@@ -86,6 +86,9 @@ class DirectoryListing(BaseModel):
     discord: ProviderList
     telegram: ProviderList
     google_chat: ProviderList = Field(default_factory=lambda: ProviderList(configured=False))
+    # Rooms only: the topics seen in each Telegram forum group, by the
+    # group's chat id (``id`` is the topic's message_thread_id).
+    telegram_topics: dict[str, list[DirectoryOption]] = Field(default_factory=dict)
 
 
 class SlackMatch(BaseModel):
@@ -380,6 +383,31 @@ def _telegram_list(kind: Kind) -> ProviderList:
     return ProviderList(configured=True, options=options)
 
 
+def _telegram_topics(groups: ProviderList) -> dict[str, list[DirectoryOption]]:
+    """The topics seen in the groups listed, for the department page's topic
+    picker."""
+    from openexecutive.integrations.telegram_chats import list_topics
+
+    listed = {o.id for o in groups.options}
+    try:
+        seen = list_topics(listed)
+    except Exception:
+        logger.exception("chat_directory: could not read Telegram topics")
+        return {}
+    return {
+        chat_id: [
+            DirectoryOption(
+                id=str(t.topic_id),
+                name=t.name or f"Topic {t.topic_id}",
+                detail=f"seen since {t.first_seen_at[:10]}",
+            )
+            for t in topics
+        ]
+        for chat_id, topics in seen.items()
+        if chat_id in listed
+    }
+
+
 def _telegram_linked_name(chat_id: str) -> str:
     """Who on the roster already has this Telegram chat, if anyone."""
     from openexecutive.people import store as people_store
@@ -484,4 +512,7 @@ async def list_directory(kind: Kind) -> DirectoryListing:
     )
     # Google Chat lists rooms only: people reach it by DM, never picked.
     google_chat = await _google_chat_spaces() if kind == "channels" else ProviderList(configured=False)
-    return DirectoryListing(slack=slack, discord=discord, telegram=telegram, google_chat=google_chat)
+    topics = _telegram_topics(telegram) if kind == "channels" else {}
+    return DirectoryListing(
+        slack=slack, discord=discord, telegram=telegram, google_chat=google_chat, telegram_topics=topics
+    )

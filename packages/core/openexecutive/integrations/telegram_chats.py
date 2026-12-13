@@ -14,15 +14,22 @@ Only a webhook whose secret checked out records anything: without
 name of their choosing next to a chat id. A row is a suggestion only; it
 grants nothing (the roster still decides who is answered).
 
+Topics of a forum group are kept the same way, in ``telegram_topics``: one row
+per (group, topic) with the topic's name, learned from the message that
+created or renamed it (a message in a topic carries that one as the message it
+replies to). The department page offers them by name; Telegram has no API that
+lists a group's topics either.
+
 Reads never create the table, so an unconfigured DB reads as empty. The table
-keeps the ``MAX_ROWS`` most recently seen chats.
+keeps the ``MAX_ROWS`` most recently seen chats, and ``MAX_TOPICS`` topics a
+group.
 """
 from __future__ import annotations
 
 import logging
 import os
 import sqlite3
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,6 +51,8 @@ GROUP_TYPES = frozenset({"group", "supergroup"})
 # can never push the people out, or the other way round.
 MAX_ROWS = 250
 _MAX_TEXT = 200
+MAX_TOPICS = 100
+TOPICS_TABLE = "telegram_topics"
 
 _DDL = f"""
     CREATE TABLE IF NOT EXISTS {TABLE} (
@@ -56,6 +65,14 @@ _DDL = f"""
     );
     CREATE INDEX IF NOT EXISTS idx_telegram_chats_seen
         ON {TABLE}(chat_type, last_seen_at DESC);
+    CREATE TABLE IF NOT EXISTS {TOPICS_TABLE} (
+        chat_id TEXT NOT NULL,
+        topic_id INTEGER NOT NULL,
+        name TEXT NOT NULL DEFAULT '',
+        first_seen_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        PRIMARY KEY (chat_id, topic_id)
+    );
 """
 
 
@@ -66,6 +83,16 @@ class TelegramChat(BaseModel):
     chat_type: str
     title: str
     username: str
+    first_seen_at: str
+    last_seen_at: str
+
+
+class TelegramTopic(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    chat_id: str
+    topic_id: int
+    name: str
     first_seen_at: str
     last_seen_at: str
 
@@ -138,16 +165,81 @@ def record_chat(
             """,
             (*sorted(kind), *sorted(kind), MAX_ROWS),
         )
+        # A group pushed out above takes its topics with it, so the topics
+        # stay bounded by the groups kept.
+        conn.execute(f"DELETE FROM {TOPICS_TABLE} WHERE chat_id NOT IN (SELECT chat_id FROM {TABLE})")
+    return True
+
+
+def _topic_name(message: dict[str, Any]) -> tuple[str, bool]:
+    """The topic's name when this message shows it, and whether it is the
+    current one. The service message that created or renamed the topic is;
+    the creation message any other message in it replies to may be a name
+    the topic has since dropped, so it only fills in a name not yet known."""
+    for key in ("forum_topic_edited", "forum_topic_created"):
+        event = message.get(key)
+        if isinstance(event, dict) and (name := _clip(event.get("name"))):
+            return name, True
+    replied = message.get("reply_to_message")
+    if isinstance(replied, dict):
+        event = replied.get("forum_topic_created")
+        if isinstance(event, dict) and (name := _clip(event.get("name"))):
+            return name, False
+    return "", False
+
+
+def record_topic(
+    message: dict[str, Any], *, now: datetime | None = None, db_path: Path | None = None
+) -> bool:
+    """Upsert the forum topic a group message was sent in. Returns whether a
+    row was written (False outside a topic)."""
+    from openexecutive.integrations.telegram_bot import _topic_id
+
+    chat = message.get("chat")
+    if not isinstance(chat, dict) or chat.get("type") not in GROUP_TYPES:
+        return False
+    chat_id = chat.get("id")
+    topic_id = _topic_id(message)
+    if not isinstance(chat_id, int) or isinstance(chat_id, bool) or topic_id is None:
+        return False
+    name, current = _topic_name(message)
+    stamp = (now or datetime.now(UTC)).isoformat()
+    with _conn(db_path) as conn:
+        conn.executescript(_DDL)
+        conn.execute(
+            f"""
+            INSERT INTO {TOPICS_TABLE} (chat_id, topic_id, name, first_seen_at, last_seen_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, topic_id) DO UPDATE SET
+                name = CASE
+                    WHEN excluded.name != '' AND (? OR {TOPICS_TABLE}.name = '') THEN excluded.name
+                    ELSE {TOPICS_TABLE}.name
+                END,
+                last_seen_at = excluded.last_seen_at
+            """,
+            (str(chat_id), topic_id, name, stamp, stamp, int(current)),
+        )
+        conn.execute(
+            f"""
+            DELETE FROM {TOPICS_TABLE} WHERE chat_id = ? AND topic_id NOT IN (
+                SELECT topic_id FROM {TOPICS_TABLE} WHERE chat_id = ?
+                ORDER BY last_seen_at DESC LIMIT ?
+            )
+            """,
+            (str(chat_id), str(chat_id), MAX_TOPICS),
+        )
     return True
 
 
 def forget_chat(chat_id: int | str, *, db_path: Path | None = None) -> None:
-    """Drop a chat (a group Telegram moved to a new supergroup id)."""
-    try:
-        with _conn(db_path) as conn:
-            conn.execute(f"DELETE FROM {TABLE} WHERE chat_id = ?", (str(chat_id),))
-    except sqlite3.OperationalError:
-        pass  # no table yet: nothing to forget
+    """Drop a chat (a group Telegram moved to a new supergroup id) and its
+    topics."""
+    for table in (TABLE, TOPICS_TABLE):
+        try:
+            with _conn(db_path) as conn:
+                conn.execute(f"DELETE FROM {table} WHERE chat_id = ?", (str(chat_id),))
+        except sqlite3.OperationalError:
+            pass  # no table yet: nothing to forget
 
 
 def record_from_update(update: dict[str, Any], *, db_path: Path | None = None) -> None:
@@ -163,7 +255,8 @@ def record_from_update(update: dict[str, Any], *, db_path: Path | None = None) -
                 if isinstance(migrated_to, int) and isinstance(chat.get("id"), int):
                     forget_chat(chat["id"], db_path=db_path)
                     return
-                record_chat(chat, db_path=db_path)
+                if record_chat(chat, db_path=db_path):
+                    record_topic(message, db_path=db_path)
             return
         # The bot was added to (or removed from) a group.
         member = update.get("my_chat_member")
@@ -194,3 +287,27 @@ def list_chats(kind: str, *, db_path: Path | None = None) -> list[TelegramChat]:
     except sqlite3.OperationalError:
         return []  # no DB or table yet
     return [TelegramChat(**dict(r)) for r in rows]
+
+
+def list_topics(
+    chat_ids: Iterable[str] | None = None, *, db_path: Path | None = None
+) -> dict[str, list[TelegramTopic]]:
+    """The topics seen in these groups (every group when None), by group chat
+    id, most recent first."""
+    wanted = None if chat_ids is None else sorted({str(c) for c in chat_ids})
+    if wanted == [] or not _resolve(db_path).exists():
+        return {}
+    where = "" if wanted is None else f"WHERE chat_id IN ({','.join('?' for _ in wanted)})"
+    try:
+        with _conn(db_path) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM {TOPICS_TABLE} {where} ORDER BY chat_id, last_seen_at DESC",
+                tuple(wanted or ()),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return {}  # no DB or table yet
+    out: dict[str, list[TelegramTopic]] = {}
+    for r in rows:
+        topic = TelegramTopic(**dict(r))
+        out.setdefault(topic.chat_id, []).append(topic)
+    return out

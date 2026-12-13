@@ -4727,7 +4727,8 @@ departments:
     department and its head — see research_watch_policy.
   channels: |
     Each department can optionally configure `slack_channel_id`,
-    `discord_channel_id`, and `telegram_chat_id` on its row. When set,
+    `discord_channel_id`, and `telegram_chat_id` (plus
+    `telegram_topic_id`, a topic of that forum group) on its row. When set,
     the Executive can post to the department's team room via
     `send_department_message` instead of (or in addition to) DMing
     the head. Nullable — a department with no channel configured has
@@ -9323,7 +9324,16 @@ integrations:
         first_seen_at, last_seen_at; newest 250 kept per kind, so new
         groups never push people out). Private chats are
         people, group/supergroup are rooms. A group that migrated to a
-        supergroup or removed the bot is dropped.
+        supergroup or removed the bot is dropped. The forum topics seen
+        in a group go to table telegram_topics (chat_id + topic_id PK,
+        name, first_seen_at, last_seen_at; newest 100 per group; dropped
+        with the group), the name read from forum_topic_created /
+        forum_topic_edited on the message, or from the creation message
+        it replies to (only to fill a name not yet known: after a rename
+        that one holds the old name). A group pushed out of
+        telegram_chats takes its topics with it.
+        GET /chat-directory/channels returns them as telegram_topics
+        {group chat id: [options]} for the department topic picker.
       • TRUST: Telegram chats are recorded only when TELEGRAM_WEBHOOK_SECRET
         checked out; without it anyone could post an update putting a name
         of their choice next to a chat id. A row is a suggestion only and
@@ -10032,9 +10042,20 @@ integrations:
     plain group's reply thread also carries message_thread_id, so the
     flag, not the field, decides; General has none and stays
     telegram:{chat}. Access is unchanged: the roster gate, channel_ref and
-    is_dm still name the chat. Linking a topic to a department (outbound
-    posts) is part 2; topics stay outbound-only for routing (maintainer's
-    call on #1260).
+    is_dm still name the chat.
+    Department topics (#1260 part 2): a department's telegram_topic_id
+    (departments row, INTEGER, beside telegram_chat_id) is the topic of
+    its group that send_department_message / post_department_notice post
+    to (broadcast_tools._dispatch passes it as message_thread_id; the
+    chat line is kept per topic, telegram:{chat}:t{topic}). Outbound
+    only, per the maintainer's call on #1260: a message in that topic is
+    answered like any group message and is never routed to the
+    department. PATCH /departments/{slug} takes it with
+    2 <= id <= 2**31-1, refuses it (422) without a group, and drops it
+    when the group changes or is cleared, since a topic id names a topic
+    of one group only. The drop is done in the same UPDATE as the group
+    change (store.update_department, SET evaluated against the old row),
+    so two racing PATCHes cannot leave a topic on another group.
   google_chat: Webhook + service-account auth.
   setup_status: |
     GET /setup/status (api/routes/setup_status.py; checks in

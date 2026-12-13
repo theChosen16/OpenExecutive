@@ -5339,6 +5339,8 @@ export interface DepartmentConfig {
   slack_channel_id: string | null;
   discord_channel_id: string | null;
   telegram_chat_id: string | null;
+  /** A topic of that group (forum groups): its posts go there instead of General. */
+  telegram_topic_id?: number | null;
   // A Google Chat space the Chat app is in ("spaces/…").
   google_chat_space?: string | null;
   // Named external entities this department wants monitored. The research
@@ -5409,6 +5411,8 @@ export interface DepartmentPatch {
   slack_channel_id?: string | null;
   discord_channel_id?: string | null;
   telegram_chat_id?: string | null;
+  /** A topic of that group (forum groups): its posts go there. */
+  telegram_topic_id?: number | null;
   google_chat_space?: string | null;
   watched_entities?: string[];
 }

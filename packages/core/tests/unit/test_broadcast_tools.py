@@ -38,7 +38,7 @@ def _stub_post(
     """Stub one of the integration-specific _post_* helpers, capture the args."""
     captured: dict[str, Any] = {}
 
-    async def _stub(channel_id: str, text: str) -> dict[str, Any]:
+    async def _stub(channel_id: str, text: str, *_rest: Any) -> dict[str, Any]:
         captured["channel_id"] = channel_id
         captured["text"] = text
         return response

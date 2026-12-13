@@ -28,9 +28,11 @@ export interface DirectoryListing {
   telegram: ProviderList;
   /** Rooms only: the group spaces the Google Chat app is in. */
   google_chat: ProviderList;
+  /** Rooms only: the topics seen in each Telegram forum group, by its chat id. */
+  telegram_topics?: Record<string, DirectoryOption[]>;
 }
 
-export type ChatProvider = keyof DirectoryListing;
+export type ChatProvider = "slack" | "discord" | "telegram" | "google_chat";
 
 export function findOption(options: readonly DirectoryOption[], id: string): DirectoryOption | null {
   const want = id.trim();

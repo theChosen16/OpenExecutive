@@ -82,6 +82,8 @@ The easy way: ask the person to send the bot any message, then pick them by name
 
 **Groups with topics.** In a group with topics turned on, the bot answers in the topic the message was posted in, and each topic is a conversation of its own (`/new` there starts over only that topic). Access is still the group's: linking the group gives the bot every topic in it. Everyone in a group can read every topic, so a topic is not a private space. Use a separate group for anything only some people should see.
 
+**One group, a topic per department.** A department can post into one topic of its group instead of General. In the department's **Channels** settings, pick the group under **Telegram group**, then the topic under **Telegram topic**. The bot learns a topic's name from messages it sees there, so send any message in the topic first. If the topic isn't listed, enter its number by hand: it is the number after the group in the topic's link (`t.me/c/1234567890/17` is topic 17; in a link to a message in the topic, it is the middle number). Leave the topic empty to post in General. Picking another group clears the topic. This only changes where the department's posts go. A message in that topic is answered like any other message in the group and is not sent to the department.
+
 To find a chat ID, message the bot once and check the API logs for:
 
 ```

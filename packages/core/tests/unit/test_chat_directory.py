@@ -409,7 +409,8 @@ def test_routes_answer_the_owner(client: TestClient, monkeypatch: pytest.MonkeyP
 
     assert (people.status_code, channels.status_code, lookup.status_code) == (200, 200, 200)
     body = people.json()
-    assert set(body) == {"slack", "discord", "telegram", "google_chat"}
+    assert set(body) == {"slack", "discord", "telegram", "google_chat", "telegram_topics"}
+    assert body["telegram_topics"] == {}
     assert body["discord"] == {
         "configured": False, "ok": True, "options": [], "truncated": False, "members_available": None,
     }

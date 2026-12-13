@@ -225,8 +225,9 @@ async def _post_discord_channel(channel_id: str, text: str) -> dict[str, Any]:
     return {"status": "sent", "channel": channel_id}
 
 
-async def _post_telegram_chat(chat_id: str, text: str) -> dict[str, Any]:
-    """Post to a Telegram group / channel by chat_id (numeric as string)."""
+async def _post_telegram_chat(chat_id: str, text: str, topic_id: int | None = None) -> dict[str, Any]:
+    """Post to a Telegram group / channel by chat_id (numeric as string),
+    into ``topic_id`` when it names a topic of a forum group."""
     from openexecutive.config import get_settings
     from openexecutive.integrations.telegram_bot import send_message
 
@@ -238,11 +239,11 @@ async def _post_telegram_chat(chat_id: str, text: str) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {"error": f"telegram chat_id must be a numeric string, got {chat_id!r}"}
     try:
-        await send_message(settings.telegram_bot_token, chat_id_int, text)
+        await send_message(settings.telegram_bot_token, chat_id_int, text, topic_id=topic_id)
     except Exception as exc:
         logger.exception("broadcast_tools: telegram post failed")
         return {"error": f"telegram post failed: {exc}"}
-    return {"status": "sent", "channel": str(chat_id_int)}
+    return {"status": "sent", "channel": str(chat_id_int), **({"topic": topic_id} if topic_id else {})}
 
 
 async def _post_google_chat_space(space: str, text: str) -> dict[str, Any]:
@@ -263,17 +264,21 @@ async def _post_google_chat_space(space: str, text: str) -> dict[str, Any]:
 
 
 async def _dispatch(
-    integration: str, channel_id: str, text: str
+    integration: str, channel_id: str, text: str, *, telegram_topic_id: int | None = None
 ) -> dict[str, Any]:
     from openexecutive.orchestrator.disclosure import with_chat_line
 
-    text = with_chat_line(text, f"{integration}:{channel_id}")
+    topic_id = telegram_topic_id if integration == "telegram" else None
+    # A topic is its own conversation (``telegram_bot.stream_id``), so it
+    # gets the chat line on its own schedule too.
+    room = f"{channel_id}:t{topic_id}" if topic_id else channel_id
+    text = with_chat_line(text, f"{integration}:{room}")
     if integration == "slack":
         return await _post_slack_channel(channel_id, text)
     if integration == "discord":
         return await _post_discord_channel(channel_id, text)
     if integration == "telegram":
-        return await _post_telegram_chat(channel_id, text)
+        return await _post_telegram_chat(channel_id, text, topic_id)
     if integration == "google_chat":
         return await _post_google_chat_space(channel_id, text)
     return {"error": f"unknown integration {integration!r}"}
@@ -366,7 +371,7 @@ async def handle_send_department_message(tool_input: dict[str, Any]) -> str:
             )
         })
 
-    result = await _dispatch(integration, channel_id, text)
+    result = await _dispatch(integration, channel_id, text, telegram_topic_id=cfg.telegram_topic_id)
     ok = "status" in result and result["status"] == "sent"
     _audit(tool="send_department_message", ok=ok, integration=integration,
            target=slug, text_len=len(text),
@@ -494,7 +499,7 @@ async def post_department_notice(
     ):
         if not channel_id:
             continue
-        result = await _dispatch(integration, channel_id, clean)
+        result = await _dispatch(integration, channel_id, clean, telegram_topic_id=cfg.telegram_topic_id)
         ok = result.get("status") == "sent"
         _audit(tool=tool, ok=ok, integration=integration, target=department_slug,
                text_len=len(clean), reason=None if ok else str(result.get("error", ""))[:120])

@@ -214,6 +214,13 @@ def _migrate_add_channel_columns(conn: sqlite3.Connection) -> None:
         except sqlite3.OperationalError as exc:
             if "duplicate column" not in str(exc).lower():
                 raise
+    # The topic of the Telegram group a forum group's posts go to.
+    if "telegram_topic_id" not in existing:
+        try:
+            conn.execute("ALTER TABLE departments ADD COLUMN telegram_topic_id INTEGER")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
 
 
 def _migrate_add_watched_entities_column(conn: sqlite3.Connection) -> None:
@@ -443,12 +450,22 @@ def _row_to_config(row: sqlite3.Row) -> DepartmentConfig:
         slack_channel_id=_opt_col("slack_channel_id"),
         discord_channel_id=_opt_col("discord_channel_id"),
         telegram_chat_id=_opt_col("telegram_chat_id"),
+        telegram_topic_id=_opt_int_col(row, "telegram_topic_id"),
         google_chat_space=_opt_col("google_chat_space"),
         watched_entities=(
             [str(e) for e in watched if isinstance(e, str) and e.strip()]
             if isinstance(watched, list) else []
         ),
     )
+
+
+def _opt_int_col(row: sqlite3.Row, name: str) -> int | None:
+    """An INTEGER column added by a migration: None when absent or NULL."""
+    try:
+        value = row[name]
+    except (IndexError, KeyError):
+        return None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _row_to_goal(row: sqlite3.Row) -> Goal:
@@ -631,6 +648,7 @@ def update_department(
     slack_channel_id: str | None | object = _UNSET,
     discord_channel_id: str | None | object = _UNSET,
     telegram_chat_id: str | None | object = _UNSET,
+    telegram_topic_id: int | None | object = _UNSET,
     google_chat_space: str | None | object = _UNSET,
     watched_entities: list[str] | None = None,
     db_path: Path | None = None,
@@ -671,16 +689,39 @@ def update_department(
         fields.append(("discord_channel_id", discord_channel_id))
     if telegram_chat_id is not _UNSET:
         fields.append(("telegram_chat_id", telegram_chat_id))
+    # A topic id names a topic of one group only. Both rules read the row as
+    # it is when this one statement runs, so a PATCH racing another cannot
+    # leave a topic on a group it was not picked for.
+    exprs: list[tuple[str, tuple[object, ...]]] = []
+    if telegram_topic_id is not _UNSET and telegram_topic_id is not None:
+        if telegram_chat_id is _UNSET:
+            # Only on the group already set.
+            exprs.append((
+                "telegram_topic_id = CASE WHEN COALESCE(telegram_chat_id, '') != '' THEN ? ELSE NULL END",
+                (telegram_topic_id,),
+            ))
+        else:
+            fields.append(("telegram_topic_id", telegram_topic_id if telegram_chat_id else None))
+    elif telegram_topic_id is None:
+        fields.append(("telegram_topic_id", None))
+    elif telegram_chat_id is not _UNSET:
+        # A new or cleared group drops the topic; the same group keeps it.
+        exprs.append((
+            "telegram_topic_id = CASE WHEN telegram_chat_id IS ? THEN telegram_topic_id ELSE NULL END",
+            (telegram_chat_id,),
+        ))
     if google_chat_space is not _UNSET:
         fields.append(("google_chat_space", google_chat_space))
     if watched_entities is not None:
         fields.append(("watched_entities_json", json.dumps(list(watched_entities))))
-    if not fields:
+    if not fields and not exprs:
         # Nothing to update; confirm the row exists so the route can 404.
         return get_department(slug, db_path) is not None
     fields.append(("updated_at", _now()))
-    set_clause = ", ".join(f"{name} = ?" for name, _ in fields)
-    values = [value for _, value in fields] + [slug]
+    # SQLite evaluates every SET expression against the row before the
+    # update, so the topic rules above see the old telegram_chat_id.
+    set_clause = ", ".join([sql for sql, _ in exprs] + [f"{name} = ?" for name, _ in fields])
+    values = [v for _, params in exprs for v in params] + [value for _, value in fields] + [slug]
     with _get_conn(db_path) as conn:
         cursor = conn.execute(
             f"UPDATE departments SET {set_clause} WHERE slug = ?", values

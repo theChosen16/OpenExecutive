@@ -20,7 +20,7 @@ import {
   type Goal,
   type Person,
 } from "@/lib/api";
-import { type ChatProvider, closestOption, findOption } from "@/lib/chatDirectory";
+import { type ChatProvider, closestOption, findOption, type ProviderList } from "@/lib/chatDirectory";
 import {
   WEEKDAYS,
   checkInSpec,
@@ -195,6 +195,8 @@ export default function DepartmentDetailPage() {
     slack_channel_id: "",
     discord_channel_id: "",
     telegram_chat_id: "",
+    // A topic of that group, by its id; empty posts in General.
+    telegram_topic_id: "",
     google_chat_space: "",
     // One entity per line in the textarea; split + trimmed on save.
     watched_entities: "",
@@ -221,10 +223,35 @@ export default function DepartmentDetailPage() {
     (id: string) => setSettingsForm((f) => (f.discord_channel_id === id ? f : { ...f, discord_channel_id: id })),
     [],
   );
+  // A topic id names a topic of one group only, so a new group drops it.
   const setTelegramGroup = useCallback(
-    (id: string) => setSettingsForm((f) => (f.telegram_chat_id === id ? f : { ...f, telegram_chat_id: id })),
+    (id: string) =>
+      setSettingsForm((f) => (f.telegram_chat_id === id ? f : { ...f, telegram_chat_id: id, telegram_topic_id: "" })),
     [],
   );
+  const setTelegramTopic = useCallback(
+    (id: string) => setSettingsForm((f) => (f.telegram_topic_id === id ? f : { ...f, telegram_topic_id: id })),
+    [],
+  );
+  // The topics the bot has seen in the picked group, as a picker list.
+  const telegramTopicList = (chatId: string): ProviderList | null | undefined =>
+    channelDirectory === undefined
+      ? undefined
+      : channelDirectory === null || !channelDirectory.telegram.configured
+        ? null
+        : {
+            configured: true,
+            ok: channelDirectory.telegram.ok,
+            options: channelDirectory.telegram_topics?.[chatId.trim()] ?? [],
+            truncated: false,
+            members_available: null,
+          };
+  const telegramRoomName = (chatId: string, topicId: number | null | undefined) => {
+    const group = channelName("telegram", chatId);
+    if (topicId == null) return group;
+    const topic = findOption(channelDirectory?.telegram_topics?.[chatId] ?? [], String(topicId));
+    return `${group} › ${topic?.name ?? `topic ${topicId}`}`;
+  };
   const setGoogleChatSpace = useCallback(
     (id: string) => setSettingsForm((f) => (f.google_chat_space === id ? f : { ...f, google_chat_space: id })),
     [],
@@ -286,6 +313,7 @@ export default function DepartmentDetailPage() {
           slack_channel_id: d.config.slack_channel_id ?? "",
           discord_channel_id: d.config.discord_channel_id ?? "",
           telegram_chat_id: d.config.telegram_chat_id ?? "",
+          telegram_topic_id: d.config.telegram_topic_id != null ? String(d.config.telegram_topic_id) : "",
           google_chat_space: d.config.google_chat_space ?? "",
           watched_entities: (d.config.watched_entities ?? []).join("\n"),
         });
@@ -352,6 +380,7 @@ export default function DepartmentDetailPage() {
       slack_channel_id: dept.config.slack_channel_id ?? "",
       discord_channel_id: dept.config.discord_channel_id ?? "",
       telegram_chat_id: dept.config.telegram_chat_id ?? "",
+      telegram_topic_id: dept.config.telegram_topic_id != null ? String(dept.config.telegram_topic_id) : "",
       google_chat_space: dept.config.google_chat_space ?? "",
       watched_entities: (dept.config.watched_entities ?? []).join("\n"),
     });
@@ -385,6 +414,11 @@ export default function DepartmentDetailPage() {
     try {
       const headcountNum = settingsForm.headcount.trim() !== "" ? Number(settingsForm.headcount) : undefined;
       const budgetNum = settingsForm.budget_usd.trim() !== "" ? Number(settingsForm.budget_usd) : undefined;
+      const telegramChat = settingsForm.telegram_chat_id.trim();
+      const topicText = telegramChat ? settingsForm.telegram_topic_id.trim() : "";
+      if (topicText && !/^[1-9][0-9]{0,9}$/.test(topicText)) {
+        throw new Error("The Telegram topic ID is the number in the topic's link, like 17.");
+      }
       const updated = await updateDepartment(slug, {
         charter: {
           mission: settingsForm.mission,
@@ -399,7 +433,8 @@ export default function DepartmentDetailPage() {
         // Empty string → null clears the channel; non-empty trim sends the new id.
         slack_channel_id: settingsForm.slack_channel_id.trim() || null,
         discord_channel_id: settingsForm.discord_channel_id.trim() || null,
-        telegram_chat_id: settingsForm.telegram_chat_id.trim() || null,
+        telegram_chat_id: telegramChat || null,
+        telegram_topic_id: topicText ? Number(topicText) : null,
         google_chat_space: settingsForm.google_chat_space.trim() || null,
         // Always sent: an emptied textarea clears the list.
         watched_entities: settingsForm.watched_entities
@@ -485,7 +520,9 @@ export default function DepartmentDetailPage() {
                     ...(dept.budget_usd != null ? [["Budget", `$${dept.budget_usd.toLocaleString()}`]] : []),
                     ...(dept.config.slack_channel_id ? [["Slack channel", channelName("slack", dept.config.slack_channel_id)]] : []),
                     ...(dept.config.discord_channel_id ? [["Discord channel", channelName("discord", dept.config.discord_channel_id)]] : []),
-                    ...(dept.config.telegram_chat_id ? [["Telegram group", channelName("telegram", dept.config.telegram_chat_id)]] : []),
+                    ...(dept.config.telegram_chat_id
+                      ? [["Telegram group", telegramRoomName(dept.config.telegram_chat_id, dept.config.telegram_topic_id)]]
+                      : []),
                     ...(dept.config.google_chat_space ? [["Google Chat space", channelName("google_chat", dept.config.google_chat_space)]] : []),
                     ...((dept.config.watched_entities ?? []).length > 0
                       ? [["Watched entities", (dept.config.watched_entities ?? []).join(", ")]]
@@ -733,6 +770,19 @@ export default function DepartmentDetailPage() {
                           rawLabel="Telegram chat ID"
                           rawPlaceholder="-1001234567890"
                         />
+                        {settingsForm.telegram_chat_id.trim() && (
+                          <ChatPicker
+                            label="Telegram topic (optional)"
+                            value={settingsForm.telegram_topic_id}
+                            onChange={setTelegramTopic}
+                            list={telegramTopicList(settingsForm.telegram_chat_id)}
+                            unavailableText="No topics seen in this group. Leave it empty to post in General."
+                            notListedHint="Not listed? Send any message in the topic. Empty posts in General."
+                            rawLabel="Telegram topic ID"
+                            rawPlaceholder="17"
+                            rawHint="The number after the group in the topic's link: t.me/c/1234567890/17 is topic 17. Empty posts in General."
+                          />
+                        )}
                         {(channelDirectory?.google_chat?.configured || settingsForm.google_chat_space) && (
                           <ChatPicker
                             label="Google Chat space"

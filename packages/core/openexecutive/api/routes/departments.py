@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -26,6 +27,7 @@ from openexecutive.departments.cadence import (
 )
 from openexecutive.departments.models import (
     DepartmentCharter,
+    DepartmentConfig,
     DepartmentState,
     Goal,
     GoalStatus,
@@ -78,6 +80,10 @@ class DepartmentPatch(BaseModel):
     slack_channel_id: str | None = None
     discord_channel_id: str | None = None
     telegram_chat_id: str | None = None
+    # A topic of that group (a forum group's message_thread_id). Telegram
+    # keeps thread ids in a signed 32-bit int; 1 is never a topic (it is
+    # General's id in some clients), so it starts at 2.
+    telegram_topic_id: int | None = Field(default=None, ge=2, le=2**31 - 1)
     google_chat_space: str | None = Field(default=None, max_length=200, pattern=r"^spaces/[A-Za-z0-9_-]{1,128}$")
     # Named external entities the department wants watched (strong grounding
     # for the research watch policy). Sending `[]` clears the list.
@@ -230,6 +236,20 @@ def delete_department(slug: str) -> Response:
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+def _telegram_topic_after(
+    config: DepartmentConfig, patch: DepartmentPatch, raw: dict[str, Any]
+) -> int | None | object:
+    """The Telegram topic the request names, or ``_UNSET``. A topic needs a
+    group to be in (422 here); ``store.update_department`` drops the topic
+    when the group changes, in the same statement as the change."""
+    if "telegram_topic_id" not in raw:
+        return _UNSET
+    chat_after = (patch.telegram_chat_id or None) if "telegram_chat_id" in raw else config.telegram_chat_id
+    if patch.telegram_topic_id is not None and not (chat_after or "").strip():
+        raise HTTPException(status_code=422, detail="A Telegram topic needs the Telegram group it is in.")
+    return patch.telegram_topic_id
+
+
 @router.patch("/departments/{slug}", response_model=DepartmentDetail)
 def patch_department(slug: str, patch: DepartmentPatch) -> DepartmentDetail:
     before = store.get_department(slug)
@@ -249,6 +269,8 @@ def patch_department(slug: str, patch: DepartmentPatch) -> DepartmentDetail:
                 status_code=422,
                 detail=f"Invalid {name} cadence {spec!r}: use {CADENCE_FORMATS_HINT}.",
             )
+
+    topic_id = _telegram_topic_after(before.config, patch, raw)
 
     # A department head is chased by check-ins and routed approvals, so a new
     # head must be a team member. One of the principal's contacts gets exactly
@@ -284,6 +306,7 @@ def patch_department(slug: str, patch: DepartmentPatch) -> DepartmentDetail:
         slack_channel_id=patch.slack_channel_id if "slack_channel_id" in raw else _UNSET,
         discord_channel_id=patch.discord_channel_id if "discord_channel_id" in raw else _UNSET,
         telegram_chat_id=patch.telegram_chat_id if "telegram_chat_id" in raw else _UNSET,
+        telegram_topic_id=topic_id,
         google_chat_space=patch.google_chat_space if "google_chat_space" in raw else _UNSET,
         watched_entities=patch.watched_entities,
     )

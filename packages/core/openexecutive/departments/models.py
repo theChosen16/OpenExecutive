@@ -119,6 +119,10 @@ class DepartmentConfig(BaseModel):
     slack_channel_id: str | None = None
     discord_channel_id: str | None = None
     telegram_chat_id: str | None = None
+    # One topic of that Telegram group, when it is a forum group: its posts
+    # go there instead of General (``message_thread_id``). Outbound only: a
+    # message in the topic is answered like any group message.
+    telegram_topic_id: int | None = None
     # A Google Chat space the Chat app is in ("spaces/AAAA..."), for posts.
     google_chat_space: str | None = None
     # Named external entities this department wants monitored (vendors it
