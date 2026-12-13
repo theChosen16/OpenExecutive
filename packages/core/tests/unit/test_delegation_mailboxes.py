@@ -324,3 +324,65 @@ def test_a_mailbox_is_removed(client: TestClient, creds: Path, audit: list[tuple
     assert [m["address"] for m in body["mailboxes"]] == [EMAIL]
     assert not path.exists()
     assert audit[-1][0] == "delegation_mailbox_removed"
+
+
+def test_check_for_replies_turns_on_per_mailbox(
+    client: TestClient, creds: Path, audit: list[tuple[str, dict[str, Any]]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openexecutive.delegation import inbox
+    from openexecutive.delegation.settings import set_enabled
+
+    _google(creds, None)
+    _google(creds, WORK, added=True)
+    work = gm.email_key(WORK)
+    owner = people_store.find_person_by_email(EMAIL)
+    assert owner is not None and owner.id is not None
+    checked: list[str] = []
+
+    async def status(address: str | None, **_: Any) -> str:
+        checked.append(str(address))
+        return "connected"
+
+    monkeypatch.setattr(route, "gmail_status", status)
+    # As you off: it couldn't work yet.
+    resp = client.patch(f"/delegation/mailboxes/{work}", json={"checking": True}, headers=OWNER)
+    assert resp.status_code == 409 and resp.json()["detail"]["code"] == "act_as_me_off"
+    set_enabled(owner.id, True, updated_by="test")
+    body = client.patch(f"/delegation/mailboxes/{work}", json={"checking": True}, headers=OWNER).json()
+    assert checked == [gm.mailbox_key(EMAIL, WORK)]
+    assert [(m["checking"], m["status"]) for m in body["mailboxes"]] == [(False, None), (True, "waiting")]
+    assert audit[-1][0] == "delegation_mailbox_checking_changed" and WORK not in json.dumps(audit[-1][1])
+    # The first mailbox's is Draft replies to my inbox.
+    assert not inbox.get_watch(owner.id).enabled
+    client.patch(f"/delegation/mailboxes/{gm.email_key(EMAIL)}", json={"checking": True}, headers=OWNER)
+    assert inbox.get_watch(owner.id).enabled
+    body = client.patch(f"/delegation/mailboxes/{work}", json={"checking": False}, headers=OWNER).json()
+    assert body["mailboxes"][1]["checking"] is False
+
+
+def test_a_card_from_an_added_mailbox_sends_only_while_it_is_checked(
+    client: TestClient, creds: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from openexecutive.delegation import reply_send
+    from openexecutive.delegation.settings import set_enabled
+
+    _google(creds, WORK, added=True)
+    owner = people_store.find_person_by_email(EMAIL)
+    assert owner is not None and owner.id is not None
+    set_enabled(owner.id, True, updated_by="test")
+    key = gm.mailbox_key(EMAIL, WORK)
+
+    class Box:
+        email = key
+
+        async def profile_email(self) -> str:
+            return WORK
+
+    monkeypatch.setattr("openexecutive.delegation.inbox._client_slot_active", lambda: False)
+    with pytest.raises(reply_send.SendRefused) as refused:
+        asyncio.run(reply_send.mailbox_ready(owner, key, Box()))
+    assert refused.value.code == "inbox_off"
+    mailboxes.set_checking(owner.id, WORK, True)
+    assert isinstance(asyncio.run(reply_send.mailbox_ready(owner, key, Box())), Box)

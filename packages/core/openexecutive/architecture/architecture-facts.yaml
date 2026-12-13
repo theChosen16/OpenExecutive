@@ -12123,8 +12123,33 @@ delegation:
     file, drops the row); id = email_key(address); audits
     delegation_mailbox_changed / delegation_mailbox_removed, private, id
     only. No limit, no new gate: sending from any mailbox is the same step.
-    Watcher, reply cards, drafts and mail tools still use the first mailbox
-    until they take a key.
+    Check for replies per added mailbox: columns checking, watch_since,
+    status on delegation_mailboxes (schema._add_mailbox_checking);
+    mailboxes.set_checking / record_status / checking_for; PATCH {checking}
+    (first mailbox: the inbox watch switch; same checks as turning that on,
+    via _their_own_switch + _can_turn_on(mailbox=key)); audit
+    delegation_mailbox_checking_changed. Scheduler: inbox._mailboxes_due
+    (checking rows due, or an unconfirmed send carrying an added key) ->
+    _scan_due(..., mailbox_ids) -> inbox.scan_mailboxes -> _scan_mailbox
+    (gmail_for(key), same _scan from the box's watch_since; next-due and
+    failures in process dicts _MAILBOX_NEXT/_MAILBOX_FAILURES). Cards keep
+    payload["mailbox_key"] for an added mailbox only (mailboxes.card_field);
+    mailboxes.key_of(person_email, payload) picks the client for every card
+    action (send, send from Executive, edit, redraft, card work, dismiss)
+    and never follows another person's key; reconcile/settle_sends skip
+    cards of other mailboxes (from_mailbox). reply_send.mailbox_ready takes
+    a key: an added mailbox needs its own checking on. Invites and
+    follow_ups stay first-mailbox only (invite in added mailbox: skipped
+    invite_added_mailbox). sign_in_notice: key_owner finds the person, the
+    notice names the added mailbox, row keyed by the whole key. People
+    emails reject ":" (PersonCreate/PersonPatch validator, clean_aliases).
+    Ledger column header_id (Message-ID, schema._add_inbox_header_id): _claim
+    skips a copy of an email already recorded from another mailbox
+    (copy_in_other_mailbox). DELETE closes the removed mailbox's open cards
+    (inbox.close_mailbox_cards, mailbox_removed); flagged-but-gone mailboxes
+    rest the interval (_flagged/_rest).
+    Web: MailboxesCard on Handled > Your email. Chat drafts, mail tools,
+    From choice still use the first mailbox.
   invites: |
     Meeting invites (delegation.invites), only with Read my calendar on
     (watching = calendar.enabled); off, an invite is skipped "automatic" as

@@ -13,6 +13,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from openexecutive.delegation import mailboxes
+
 logger = logging.getLogger(__name__)
 
 
@@ -175,7 +177,7 @@ async def dismiss(instance: Any, *, gmail: Any = None) -> str:
     person = get_person(int(payload.get("person_id") or instance.approver_person_id or 0))
     if person is None or person.id is None or not person.email:
         return "not_connected"
-    email = person.email.strip().lower()
+    email = mailboxes.key_of(person.email, payload)
     client = gmail if gmail is not None else gmail_for(email)
     # Recorded even when Gmail fails, so the ledger never shows a dismissed
     # card as still drafted.

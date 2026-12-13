@@ -89,6 +89,8 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
+from openexecutive.delegation import mailboxes
+
 logger = logging.getLogger(__name__)
 
 
@@ -132,19 +134,26 @@ def _check_caller(caller: Any, email: str) -> None:
 
 async def mailbox_ready(person: Any, email: str, gmail: Any = None) -> Any:
     """Their mailbox client, once a reply card may send from its tap: As
-    you and Draft replies to their inbox on, no client session active, and
-    their mailbox connected (it is read before anything goes, whoever's
-    mailbox sends). Raises ``SendRefused``."""
+    you and Draft replies to their inbox on (for an added mailbox, ``email``
+    being its key, that mailbox's Check for replies), no client session
+    active, and that mailbox connected (it is read before anything goes,
+    whoever's mailbox sends). Raises ``SendRefused``."""
     from openexecutive.delegation.gmail import (
         BLOCKING_CODES,
         STATUS_MESSAGES,
         gmail_for,
         gmail_status,
     )
+    from openexecutive.delegation.gmail import key_mailbox as gmail_key_mailbox
     from openexecutive.delegation.inbox import _client_slot_active, get_watch
     from openexecutive.delegation.settings import is_enabled
 
-    if not is_enabled(person.id) or not get_watch(person.id).enabled:
+    added = mailboxes.key_of(person.email, {mailboxes.CARD_KEY: email})
+    watching = (
+        any(box.key == added and box.checking for box in mailboxes.list_for(person.id, person.email))
+        if gmail_key_mailbox(added) else get_watch(person.id).enabled
+    )
+    if not is_enabled(person.id) or not watching:
         raise SendRefused(
             409, "inbox_off",
             "Turn on As you and Draft replies to your inbox to send from here, or send it from your mailbox.",
@@ -333,7 +342,7 @@ async def _send_checked(
                 raise SendRefused(
                     409, "learned_full", "It has learned as much as it can hold. Remove something first.",
                 )
-    client = await mailbox_ready(person, email, gmail)
+    client = await mailbox_ready(person, mailboxes.key_of(email, payload), gmail)
 
     if card_drafts.is_card_only(payload):
         # Kept on its card alone: make the draft from exactly what the card

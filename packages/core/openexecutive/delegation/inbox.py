@@ -88,12 +88,19 @@ import json
 import logging
 import re
 import sqlite3
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from openexecutive.delegation.schema import INBOX_MESSAGES_TABLE, INBOX_WATCH_TABLE, ensure_schema
+from openexecutive.delegation import mailboxes
+from openexecutive.delegation.gmail import key_mailbox as gmail_key_mailbox
+from openexecutive.delegation.schema import (
+    INBOX_MESSAGES_TABLE,
+    INBOX_WATCH_TABLE,
+    MAILBOXES_TABLE,
+    ensure_schema,
+)
 from openexecutive.utils import db
 
 logger = logging.getLogger(__name__)
@@ -370,16 +377,43 @@ def _claim(
     """Record ``message`` once; False when it already was (another scan). A
     message left for a later scan (``RETRY``) is claimed again."""
     moment = now.isoformat()
+    header = str(getattr(message, "message_id_header", "") or "").strip() or None
     conn = _connect(db_path)
     try:
+        # Only a copy another mailbox really dealt with counts: one left for a
+        # later look (RETRY) or skipped for a reason of that mailbox's own
+        # (an invite there, mail from before its switch) leaves this one free.
+        if header is not None and conn.execute(
+            f"SELECT 1 FROM {INBOX_MESSAGES_TABLE} WHERE person_id = ? AND header_id = ? "  # noqa: S608
+            "AND message_id != ? AND outcome NOT IN (?, ?) LIMIT 1",
+            (person_id, header, message.id, RETRY, SKIPPED),
+        ).fetchone():
+            # The same email, already looked at in another of their mailboxes
+            # (each gives it its own ids): recorded here as that, and never
+            # answered twice.
+            outcome, reason = SKIPPED, "copy_in_other_mailbox"
+            conn.execute(
+                f"INSERT OR IGNORE INTO {INBOX_MESSAGES_TABLE} "  # noqa: S608
+                "(person_id, message_id, thread_id, received_at, outcome, reason, header_id, created_at, "
+                "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (person_id, message.id, message.thread_id, message.received_at or None, outcome, reason,
+                 header, moment, moment),
+            )
+            conn.execute(
+                f"UPDATE {INBOX_MESSAGES_TABLE} SET outcome = ?, reason = ?, updated_at = ? "  # noqa: S608
+                "WHERE person_id = ? AND message_id = ? AND outcome = ?",
+                (outcome, reason, moment, person_id, message.id, RETRY),
+            )
+            conn.commit()
+            return False
         cur = conn.execute(
             f"INSERT OR IGNORE INTO {INBOX_MESSAGES_TABLE} "  # noqa: S608 — constant table name
             "(person_id, message_id, thread_id, received_at, sender_key, relation, outcome, reason, "
-            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "header_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 person_id, message.id, message.thread_id, message.received_at or None,
                 _sender_key(message.from_addr) if message.from_addr else None, relation or None,
-                outcome, reason, moment, moment,
+                outcome, reason, header, moment, moment,
             ),
         )
         if cur.rowcount != 1:
@@ -1118,6 +1152,157 @@ async def scan_person(person: Any, *, gmail: Any = None, now: datetime | None = 
         _SCANNING.discard(person.id)
 
 
+# When each added mailbox (``delegation.mailboxes``) is next looked at, and
+# how many checks in a row failed: keyed by (person id, mailbox address).
+# The first mailbox's are its switch's row; these restart with the process,
+# which only means one early check.
+_MAILBOX_NEXT: dict[tuple[int, str], datetime] = {}
+_MAILBOX_FAILURES: dict[tuple[int, str], int] = {}
+
+
+def _mailbox_due(person_id: int, address: str, now: datetime) -> bool:
+    next_at = _MAILBOX_NEXT.get((person_id, address))
+    return next_at is None or next_at <= now
+
+
+def _flagged(person_id: int) -> set[str]:
+    """Every added mailbox address ``_mailboxes_due`` could flag for
+    ``person_id``: its checking rows and the keys on its unconfirmed sends,
+    as stored, whether or not the mailbox can still be reached."""
+    from openexecutive.memory.decision_ledger import STATUS_EXECUTING
+
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            f"SELECT mailbox FROM {MAILBOXES_TABLE} WHERE person_id = ? AND checking = 1",  # noqa: S608
+            (person_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    out = {str(row["mailbox"]) for row in rows}
+    for card in open_cards(person_id):
+        if card.status == STATUS_EXECUTING:
+            address = gmail_key_mailbox(str(card_payload(card).get(mailboxes.CARD_KEY) or ""))
+            if address:
+                out.add(address)
+    return out
+
+
+def _rest(person_id: int, addresses: set[str], until: datetime) -> None:
+    """Not due again before ``until``: a flagged mailbox with nothing that
+    can be done waits the interval like one that was looked at."""
+    for address in addresses:
+        _MAILBOX_NEXT[(person_id, address)] = until
+
+
+async def scan_mailboxes(person: Any, *, now: datetime | None = None) -> dict[str, str]:
+    """Look at ``person``'s added mailboxes: each one with Check for replies
+    on, when it is due, the way ``scan_person`` looks at their first; and,
+    on or off, any send of theirs from one that Gmail never confirmed.
+    Returns each looked-at mailbox's status by address. Never raises."""
+    from openexecutive.audit import rows_for_person
+    from openexecutive.delegation.settings import can_delegate, is_enabled
+
+    moment = now or datetime.now(UTC)
+    looked: dict[str, str] = {}
+    if person is None or person.id is None or person.id in _SCANNING:
+        return looked
+    try:
+        boxes = [box for box in mailboxes.list_for(person.id, person.email) if not box.first]
+        sending = {mailboxes.key_of(person.email, card_payload(c)) for c in unsettled_sends(person.id)}
+        work = [
+            (box, box.checking) for box in boxes
+            if _mailbox_due(person.id, box.address, moment) and (box.checking or box.key in sending)
+        ]
+        # Flagged but gone from their list (removed, or their email changed):
+        # rests the interval, so it isn't flagged again on every tick.
+        idle = {a for a in _flagged(person.id) if _mailbox_due(person.id, a, moment)}
+        _rest(person.id, idle - {box.address for box, _ in work}, moment + _interval())
+        if not work:
+            return looked
+        if not can_delegate(person) or not is_enabled(person.id) or _client_slot_active():
+            paused = "client_slot" if can_delegate(person) and is_enabled(person.id) else "act_as_me_off"
+            for box, checking in work:
+                if checking:
+                    mailboxes.record_status(person.id, box.address, paused)
+                _MAILBOX_NEXT[(person.id, box.address)] = moment + _interval()
+            return looked
+    except Exception:
+        logger.exception("delegation.inbox: couldn't start a mailbox scan")
+        return looked
+    _SCANNING.add(person.id)
+    try:
+        with rows_for_person(person.id):
+            for box, checking in work:
+                looked[box.address] = await _scan_mailbox(person, box, checking=checking, now=moment)
+    finally:
+        _SCANNING.discard(person.id)
+    return looked
+
+
+async def _scan_mailbox(person: Any, box: Any, *, checking: bool, now: datetime) -> str:
+    """One added mailbox: scanned (``checking``) or only its unconfirmed
+    sends followed through. Records its status and when it is next due."""
+    from openexecutive.delegation.gmail import (
+        GmailAuthError,
+        GmailError,
+        GmailRateLimited,
+        gmail_for,
+        gmail_status,
+    )
+
+    slot = (person.id, box.address)
+    email = (person.email or "").strip().lower()
+    status = "ok"
+    wait = _interval()
+    try:
+        client = gmail_for(box.key)
+        reached = await gmail_status(box.key, gmail=client)
+        if reached != "connected":
+            status = reached
+            if reached == "error":
+                _MAILBOX_FAILURES[slot] = _MAILBOX_FAILURES.get(slot, 0) + 1
+                wait = _backoff(_MAILBOX_FAILURES[slot])
+            else:
+                wait = AUTH_RECHECK
+        else:
+            own = {email, *mailboxes.own_addresses(email), *await client.send_as_addresses()}
+            if checking:
+                watch = replace(get_watch(person.id), enabled=True, watch_since=box.watch_since)
+                result = await _scan(person, client, watch, now)
+                status = result.status
+                _audit("delegation_inbox_scanned", f"Checked one of person {person.id}'s mailboxes", {
+                    "person_id": person.id, "mailbox_id": box.id, **result.counts(),
+                })
+            else:
+                await settle_sends(person, client, now=now, own=own)
+            _MAILBOX_FAILURES.pop(slot, None)
+    except GmailAuthError:
+        status, wait = "needs_reconnect", AUTH_RECHECK
+    except (GmailRateLimited, GmailError) as exc:
+        status = "rate_limited" if isinstance(exc, GmailRateLimited) else "error"
+        _MAILBOX_FAILURES[slot] = _MAILBOX_FAILURES.get(slot, 0) + 1
+        wait = _backoff(_MAILBOX_FAILURES[slot])
+    except Exception:
+        logger.exception("delegation.inbox: a mailbox scan crashed")
+        status = "error"
+        _MAILBOX_FAILURES[slot] = _MAILBOX_FAILURES.get(slot, 0) + 1
+        wait = _backoff(_MAILBOX_FAILURES[slot])
+    _MAILBOX_NEXT[slot] = now + wait
+    if checking:
+        try:
+            mailboxes.record_status(person.id, box.address, status)
+        except Exception:
+            logger.warning("delegation.inbox: couldn't record a mailbox's status", exc_info=True)
+    return status
+
+
+def _interval() -> timedelta:
+    from openexecutive.config import get_settings
+
+    return timedelta(minutes=get_settings().delegation_inbox_poll_minutes)
+
+
 def _count_retry(result: ScanResult, outcome: str) -> None:
     if outcome == FAILED:
         result.failed += 1
@@ -1130,13 +1315,16 @@ async def _scan(person: Any, client: Any, watch: InboxWatch, now: datetime) -> S
     from openexecutive.delegation.gmail import GmailError, GmailNotFound
 
     email = (person.email or "").strip().lower()
-    own = {email, *await client.send_as_addresses()}
+    own = {email, *mailboxes.own_addresses(email), *await client.send_as_addresses()}
     exec_address = (get_settings().exec_email_address or "").strip().lower()
     from openexecutive.delegation import invites
 
+    added = bool(gmail_key_mailbox(mailboxes.client_key(client, email)))
+
     result = ScanResult("ok")
     result.closed = await reconcile(person, client, now=now, own=own)
-    result.closed += invites.reconcile(person.id, now=now)
+    if not added:
+        result.closed += invites.reconcile(person.id, now=now)
     cards = open_cards(person.id)
     if len(cards) >= OPEN_CARDS_MAX:
         result.status = "backlog_full"
@@ -1189,8 +1377,9 @@ async def _scan(person: Any, client: Any, watch: InboxWatch, now: datetime) -> S
             continue
         if stop:
             break
-    if result.status == "ok" and len(cards) + result.drafted < OPEN_CARDS_MAX:
-        # Handle it for me's follow-ups to the person's own unanswered email.
+    if not added and result.status == "ok" and len(cards) + result.drafted < OPEN_CARDS_MAX:
+        # Handle it for me's follow-ups to the person's own unanswered email
+        # (their first mailbox's, for now).
         from openexecutive.delegation import follow_ups
 
         try:
@@ -1275,6 +1464,12 @@ async def _consider(
     received = _parse(message.received_at)
     if received is not None and now - received < GRACE:
         return False  # not yet: mail they answer straight away never gets a card
+    if message.calendar_invite and gmail_key_mailbox(mailboxes.client_key(client, person.email)):
+        # A meeting invite in an added mailbox: answered from its calendar
+        # once those are read; for now it is left for them.
+        if _claim(person.id, message, relation="", outcome=SKIPPED, reason="invite_added_mailbox", now=now):
+            result.skipped += 1
+        return False
     if message.calendar_invite and invites.watching(person.id):
         # A meeting invite: a card to accept or decline it (Read my calendar on).
         reason = invites.skip_reason(message, own=own, exec_address=exec_address, watch_since=since, now=now)
@@ -1498,7 +1693,8 @@ async def _draft_card(
         decision_id = _create_card(
             person, message, thread, reply, draft, relation=known_as, handled_as=relation, verdict=verdict,
             on_its_own=held is None, handle_it_reason=held if on_its_own_allowed else None,
-            kept=None if draft.draft_id else card_drafts.card_fields(spec, key),
+            kept=((None if draft.draft_id else card_drafts.card_fields(spec, key)) or {})
+            | mailboxes.card_field(client, person.email),
         )
     except Exception as exc:
         logger.warning("delegation.inbox: couldn't make the card (%s)", type(exc).__name__)
@@ -1720,7 +1916,9 @@ async def settle_sends(person: Any, client: Any, *, now: datetime, own: set[str]
     """Follow through every unconfirmed send of ``person``'s; how many settled."""
     settled = 0
     for card in unsettled_sends(person.id):
-        settled += await _settle_unconfirmed_send(person, client, card, card_payload(card), own=own, now=now)
+        payload = card_payload(card)
+        if mailboxes.from_mailbox(payload, client, person.email):
+            settled += await _settle_unconfirmed_send(person, client, card, payload, own=own, now=now)
     return settled
 
 
@@ -1783,6 +1981,19 @@ def _close_card(person_id: int, card_id: int, message_id: str, reason: str, outc
     return True
 
 
+def close_mailbox_cards(person: Any, key: str) -> int:
+    """Close ``person``'s open cards made from the mailbox ``key`` once it
+    is gone from their list: nothing can settle or send them any more.
+    Their drafts stay in that mailbox. Returns how many closed."""
+    closed = 0
+    for card in open_cards(person.id):
+        payload = card_payload(card)
+        if mailboxes.key_of(person.email, payload) != key:
+            continue
+        closed += int(_close_card(person.id, card.id, str(payload.get("message_id") or ""), "mailbox_removed", CLOSED))
+    return closed
+
+
 async def reconcile(person: Any, client: Any, *, now: datetime, own: set[str]) -> int:
     """Close the person's open cards that Gmail settled; returns how many."""
     from openexecutive.delegation.gmail import GmailError
@@ -1791,6 +2002,8 @@ async def reconcile(person: Any, client: Any, *, now: datetime, own: set[str]) -
     for card in open_cards(person.id):
         if card.id in SENDING:
             continue  # the send path's, right now
+        if not mailboxes.from_mailbox(card_payload(card), client, person.email):
+            continue  # another of their mailboxes' card: settled against that one
         try:
             closed += await _reconcile_card(person, client, card, now=now, own=own)
         except GmailError:
@@ -1980,10 +2193,47 @@ def _due(now: datetime) -> list[int]:
     return due
 
 
-async def _scan_due(person_ids: list[int], now: datetime) -> None:
+def _mailboxes_due(now: datetime) -> list[int]:
+    """People with an added mailbox due a look: Check for replies on, or a
+    send from it Gmail never confirmed (``scan_mailboxes`` sorts out which)."""
+    from openexecutive.memory.decision_ledger import STATUS_EXECUTING, list_instances
+
+    due: list[int] = []
+    try:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                f"SELECT person_id, mailbox FROM {MAILBOXES_TABLE} WHERE checking = 1"  # noqa: S608
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning("delegation.inbox: couldn't read which mailboxes to check", exc_info=True)
+        rows = []
+    for row in rows:
+        person_id = int(row["person_id"])
+        if person_id not in due and _mailbox_due(person_id, str(row["mailbox"]), now):
+            due.append(person_id)
+    try:
+        sending = list_instances(DECISION_CLASS, status=STATUS_EXECUTING, limit=1000)
+    except Exception:
+        logger.warning("delegation.inbox: couldn't read the unconfirmed sends", exc_info=True)
+        sending = []
+    for card in sending:
+        approver = card.approver_person_id
+        key = str(card_payload(card).get(mailboxes.CARD_KEY) or "")
+        if approver is None or approver in due or card.id in SENDING or not gmail_key_mailbox(key):
+            continue
+        if _mailbox_due(approver, gmail_key_mailbox(key), now):
+            due.append(approver)
+    return due
+
+
+async def _scan_due(person_ids: list[int], now: datetime, mailbox_ids: list[int] | None = None) -> None:
     from openexecutive.people.store import get_person
 
-    for person_id in person_ids:
+    added = set(mailbox_ids or ())
+    for person_id in [*person_ids, *(p for p in mailbox_ids or () if p not in person_ids)]:
         try:
             person = get_person(person_id)
         except Exception:
@@ -1991,10 +2241,19 @@ async def _scan_due(person_ids: list[int], now: datetime) -> None:
             continue
         if person is None or person.archived:
             # Not theirs to have any more: waits the interval like a scan.
-            _update_watch(person_id, status="act_as_me_off", last_poll_at=now.isoformat())
-            _LAST_SETTLE[person_id] = now
+            if person_id in person_ids:
+                _update_watch(person_id, status="act_as_me_off", last_poll_at=now.isoformat())
+                _LAST_SETTLE[person_id] = now
+            if person_id in added:
+                try:
+                    _rest(person_id, _flagged(person_id), now + _interval())
+                except Exception:
+                    logger.warning("delegation.inbox: couldn't rest person %s's mailboxes", person_id, exc_info=True)
             continue
-        await scan_person(person, now=now)
+        if person_id in person_ids:
+            await scan_person(person, now=now)
+        if person_id in added:
+            await scan_mailboxes(person, now=now)
 
 
 def maybe_scan(now: datetime) -> bool:
@@ -2005,12 +2264,13 @@ def maybe_scan(now: datetime) -> bool:
         if _scan_task is not None and not _scan_task.done():
             return False
         due = _due(now)
-        if not due:
+        added = _mailboxes_due(now)
+        if not due and not added:
             return False
         from openexecutive.audit.context import unscoped_audit_rows
 
         with unscoped_audit_rows():
-            _scan_task = asyncio.create_task(_scan_due(due, now))
+            _scan_task = asyncio.create_task(_scan_due(due, now, added))
         return True
     except Exception:
         logger.exception("delegation.inbox: couldn't start a scan")

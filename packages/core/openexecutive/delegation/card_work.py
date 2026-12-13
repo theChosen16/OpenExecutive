@@ -51,6 +51,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from openexecutive.delegation import mailboxes
 from openexecutive.delegation.schema import CARD_FILES_TABLE, ensure_schema
 from openexecutive.utils import db
 
@@ -599,7 +600,7 @@ async def _run(person: Any, card_id: int, *, gmail: Any, ask: str) -> None:
         if card is None:
             return
         payload = card_payload(card)
-        client = gmail if gmail is not None else gmail_for(normalize_email(person.email))
+        client = gmail if gmail is not None else gmail_for(mailboxes.key_of(normalize_email(person.email), payload))
         profile = load_or_create_profile()
         session = Session(
             company_profile=profile if not profile.is_empty() else None,
@@ -786,7 +787,7 @@ async def _save(
         if not update_open_payload(card.id, changed, expected_json=card.proposed_payload_json):
             raise gone
         return
-    client = gmail if gmail is not None else gmail_for(normalize_email(person.email))
+    client = gmail if gmail is not None else gmail_for(mailboxes.key_of(normalize_email(person.email), payload))
     try:
         # Their mailbox holds their own words, never the Executive's.
         created = await client.create_draft(card_drafts.spec_for(changed, files))

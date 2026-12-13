@@ -931,13 +931,13 @@ async def update_delegation(request: Request, body: DelegationUpdate) -> Delegat
     return await _state(person)
 
 
-async def _can_turn_on(person: Person, *, inbox: bool) -> None:
+async def _can_turn_on(person: Person, *, inbox: bool, mailbox: str | None = None) -> None:
     """Refuse turning As you (or, with ``inbox``, Draft replies to my inbox)
-    on when it couldn't work: their own mailbox isn't connected, or As you
-    is off."""
+    on when it couldn't work: their own mailbox (or the added ``mailbox``,
+    by its key) isn't connected, or As you is off."""
     if inbox and not is_enabled(_person_id(person)):
         raise _refuse(409, "act_as_me_off", "Turn As you on first.")
-    status = await gmail_status(person.email)
+    status = await gmail_status(mailbox or person.email)
     if status != "connected":
         raise _refuse(409, _BLOCKING_CODES.get(status, "gmail_error"), STATUS_MESSAGES[status])
 
@@ -970,6 +970,17 @@ def _set_inbox(person_id: int, enabled: bool) -> None:
     )
 
 
+def _their_own_switch(request: Request, person: Person) -> None:
+    """Replies to a mailbox may go on their own under Approvals, so only the
+    person turns them on (a server without signed sign-ins sends nothing on
+    its own anyway: handle_it.signing_ok)."""
+    from openexecutive.delegation.gmail import normalize_email
+    from openexecutive.delegation.verified import NOT_YOURS, caller_refusal
+
+    if caller_refusal(api_caller.caller(request), normalize_email(person.email or "")) == NOT_YOURS:
+        raise _refuse(403, "not_yours", "Only you can turn on replies to your inbox.")
+
+
 # Checks started from the card, kept so they aren't collected mid-run.
 _CHECKS: set[asyncio.Task[Any]] = set()
 
@@ -982,14 +993,7 @@ async def update_delegation_inbox(request: Request, body: InboxUpdate) -> Delega
     if body.enabled is None and body.mailbox_drafts is None and body.follow_ups is None:
         raise _refuse(422, "nothing_to_change", "Say what to change.")
     if body.enabled:
-        from openexecutive.delegation.gmail import normalize_email
-        from openexecutive.delegation.verified import NOT_YOURS, caller_refusal
-
-        # Its replies may go on their own under Approvals, so only the
-        # person turns it on (a server without signed sign-ins sends nothing
-        # on its own anyway: handle_it.signing_ok).
-        if caller_refusal(api_caller.caller(request), normalize_email(person.email or "")) == NOT_YOURS:
-            raise _refuse(403, "not_yours", "Only you can turn on replies to your inbox.")
+        _their_own_switch(request, person)
         await _can_turn_on(person, inbox=True)
     if body.mailbox_drafts is not None:
         _set_mailbox_drafts(person_id, body.mailbox_drafts)
@@ -1648,6 +1652,12 @@ class MailboxOut(BaseModel):
     name: str
     default: bool
     first: bool
+    # Check for replies: an added mailbox's own switch, and how its last
+    # check went (``inbox.STATUS_MESSAGES``); the first one's is Draft
+    # replies to my inbox (``DelegationOut``).
+    checking: bool = False
+    status: str | None = None
+    status_message: str | None = None
 
 
 class MailboxesOut(BaseModel):
@@ -1664,10 +1674,14 @@ class MailboxUpdate(BaseModel):
     # Only true: a brand-new email starts from this one. Another mailbox
     # being made the default is how this one stops being it.
     default: Literal[True] | None = None
+    # Check for replies in this mailbox: drafts replies to its mail the way
+    # Draft replies to my inbox does for the first one (which this turns).
+    checking: bool | None = None
 
 
 def _mailboxes_out(person: Person) -> MailboxesOut:
     from openexecutive.delegation import mailboxes
+    from openexecutive.delegation.inbox import STATUS_MESSAGES as WATCH_MESSAGES
 
     boxes = mailboxes.list_for(_person_id(person), person.email)
     return MailboxesOut(
@@ -1675,6 +1689,8 @@ def _mailboxes_out(person: Person) -> MailboxesOut:
             MailboxOut(
                 id=box.id, address=box.address, provider=box.provider,
                 name=box.name, default=box.default, first=box.first,
+                checking=box.checking, status=box.status,
+                status_message=WATCH_MESSAGES.get(box.status) if box.status else None,
             )
             for box in boxes
         ],
@@ -1700,12 +1716,25 @@ async def get_delegation_mailboxes(request: Request) -> MailboxesOut:
 
 @router.patch("/delegation/mailboxes/{mailbox_id}", response_model=MailboxesOut)
 async def update_delegation_mailbox(request: Request, mailbox_id: str, body: MailboxUpdate) -> MailboxesOut:
-    """Rename one of the caller's mailboxes, or start new emails from it."""
+    """Rename one of the caller's mailboxes, start new emails from it, or
+    turn its Check for replies on or off."""
     from openexecutive.delegation import mailboxes
 
     person = _caller(request)
     person_id = _person_id(person)
     box = _mailbox(person, mailbox_id)
+    if body.checking:
+        _their_own_switch(request, person)
+        await _can_turn_on(person, inbox=True, mailbox=box.key)
+    if body.checking is not None and box.first:
+        _set_inbox(person_id, body.checking)
+    elif body.checking is not None and body.checking != box.checking:
+        mailboxes.set_checking(person_id, box.address, body.checking)
+        _audit(
+            "delegation_mailbox_checking_changed",
+            f"Check for replies turned {'on' if body.checking else 'off'} for one of person {person_id}'s mailboxes",
+            {"person_id": person_id, "mailbox_id": box.id, "enabled": body.checking},
+        )
     if body.name is not None:
         try:
             mailboxes.rename(person_id, box.address, body.name)
@@ -1737,6 +1766,13 @@ async def delete_delegation_mailbox(request: Request, mailbox_id: str) -> Mailbo
     except OSError as exc:
         logger.warning("delegation: couldn't remove mailbox %s for person %s", box.id, person_id, exc_info=True)
         raise _refuse(503, "mailbox_remove_failed", "Couldn't remove that mailbox just now. Try again.") from exc
+    if not box.first:
+        from openexecutive.delegation import inbox
+
+        try:
+            inbox.close_mailbox_cards(person, box.key)
+        except Exception:
+            logger.warning("delegation: couldn't close a removed mailbox's cards", exc_info=True)
     _audit(
         "delegation_mailbox_removed",
         f"Person {person_id} removed one of their mailboxes",

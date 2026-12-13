@@ -362,3 +362,11 @@ def test_the_owner_cannot_add_a_second_principal(client: TestClient, team: dict[
     )
     assert r.status_code == 409
     assert [p["full_name"] for p in client.get("/people").json() if p["is_principal"]] == ["Olive"]
+
+
+def test_an_email_with_a_colon_is_refused(client: TestClient) -> None:
+    # A colon would read as one of their own mailboxes' keys (person::mailbox).
+    resp = client.post("/people", json={"full_name": "Odd", "email": "a::b@example.com"})
+    assert resp.status_code == 422
+    made = client.post("/people", json={"full_name": "Even", "email": "even@example.com"}).json()
+    assert client.patch(f"/people/{made['id']}", json={"email": "even::x@example.com"}).status_code == 422

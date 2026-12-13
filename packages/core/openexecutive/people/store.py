@@ -782,7 +782,7 @@ def clean_aliases(emails: list[str], *, primary: str | None = None) -> list[str]
         if (
             not sep or not local or "." not in domain or len(addr) > 254
             or any(ch.isspace() or ord(ch) < 0x20 for ch in addr)
-            or any(ch in addr for ch in "<>,;\"")
+            or any(ch in addr for ch in "<>,;:\"")
         ):
             raise ValueError("an alias is not a valid email address")
         seen.add(norm)

@@ -1067,7 +1067,7 @@ async def test_the_scheduler_starts_due_scans_one_task_at_a_time(
     started: list[list[int]] = []
     release = asyncio.Event()
 
-    async def fake_scan_due(person_ids: list[int], now: datetime) -> None:
+    async def fake_scan_due(person_ids: list[int], now: datetime, mailbox_ids: list[int] | None = None) -> None:
         started.append(person_ids)
         await release.wait()
 
@@ -1416,3 +1416,213 @@ def test_reply_from_home_that_fails_is_not_left_busy(
     assert _ledger(db)["m1"][0] == "retry"
     broken["on"] = False
     assert isinstance(_ask(owner, mailbox, "t1", "m1"), int)
+
+
+# ── an added mailbox's own Check for replies (delegation.mailboxes) ──────────
+
+WORK = "olivia@work.example"
+
+
+class WorkInbox(FakeInbox):
+    """An added mailbox: its client is keyed ``person::mailbox`` and opens
+    the added address."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        from openexecutive.delegation import gmail as gm
+
+        self.email = gm.mailbox_key(OWNER, WORK)
+        self.aliases = []
+
+    async def profile_email(self) -> str:
+        self.calls.append("profile")
+        if self.profile_error is not None:
+            raise self.profile_error
+        return WORK
+
+    async def send_as_addresses(self) -> list[str]:
+        self.calls.append("send_as")
+        return [WORK]
+
+    async def inbox_message_ids(self, *, after: datetime, max_results: int = 25) -> list[tuple[str, str]]:
+        self.calls.append("list:inbox")
+        inbound = [
+            m for t in self.threads.values() for m in t.messages
+            if "INBOX" in m.labels and m.from_addr != WORK and _parse_at(m) >= after
+        ]
+        inbound.sort(key=lambda m: m.received_at, reverse=True)
+        return [(m.id, m.thread_id) for m in inbound][:max_results]
+
+
+def _parse_at(m: MailMessage) -> datetime:
+    return datetime.fromisoformat(m.received_at)
+
+
+@pytest.fixture
+def work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: Any) -> WorkInbox:
+    """Olivia's added work mailbox, filed, with Check for replies on since
+    an hour ago; ``gmail_for`` opens it."""
+    from openexecutive.delegation import gmail as gm
+    from openexecutive.delegation import mailboxes
+
+    directory = tmp_path / "creds"
+    directory.mkdir()
+    monkeypatch.setattr(gm, "credentials_dir", lambda: directory)
+    key = gm.mailbox_key(OWNER, WORK)
+    path = gm.credential_path(key)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"email": OWNER, "mailbox": WORK, "refresh_token": "r"}))
+    mailboxes.set_checking(owner.id, WORK, True, now=(NOW - timedelta(hours=1)).isoformat())
+    client = WorkInbox()
+    monkeypatch.setattr(gm, "gmail_for", lambda email: client if email == key else FakeInbox())
+    inbox._MAILBOX_NEXT.clear()
+    inbox._MAILBOX_FAILURES.clear()
+    return client
+
+
+def test_an_added_mailbox_drafts_its_own_mail_onto_a_card_that_names_it(
+    owner: Any, models: dict[str, Any], work: WorkInbox
+) -> None:
+    from openexecutive.delegation import mailboxes
+
+    work.add(_msg("w1", "wt1", to=[WORK]))
+    # Before it was switched on: never drafted for.
+    work.add(_msg("w0", "wt0", to=[WORK], minutes_ago=180))
+    looked = asyncio.run(inbox.scan_mailboxes(owner, now=NOW))
+    assert looked == {WORK: "ok"}
+    [card] = inbox.open_cards(owner.id)
+    payload = inbox.card_payload(card)
+    assert payload[mailboxes.CARD_KEY] == work.email and payload["thread_id"] == "wt1"
+    assert [s.thread_id for s in work.specs] == ["wt1"]
+    [box] = mailboxes.checking_for(owner.id, OWNER)
+    assert box.status == "ok"
+    # Not due again until the interval passes.
+    assert asyncio.run(inbox.scan_mailboxes(owner, now=NOW + timedelta(minutes=1))) == {}
+    # The first mailbox's look never settles the work mailbox's card.
+    first = FakeInbox()
+    assert asyncio.run(inbox.reconcile(owner, first, now=NOW, own={OWNER})) == 0
+    assert inbox.open_cards(owner.id) and not any(c.startswith("draft:") for c in first.calls)
+
+
+def test_a_first_mailbox_card_carries_no_mailbox_and_reads_as_before(
+    owner: Any, models: dict[str, Any]
+) -> None:
+    from openexecutive.delegation import mailboxes
+
+    mailbox = FakeInbox()
+    mailbox.add(_msg("m1", "t1"))
+    _scan(owner, mailbox)
+    payload = inbox.card_payload(inbox.open_cards(owner.id)[0])
+    assert mailboxes.CARD_KEY not in payload
+    assert mailboxes.key_of(OWNER, payload) == OWNER
+
+
+def test_a_card_naming_someone_elses_mailbox_is_never_followed() -> None:
+    from openexecutive.delegation import mailboxes
+
+    other = "ben@co.example::ben@work.example"
+    assert mailboxes.key_of(OWNER, {mailboxes.CARD_KEY: other}) == OWNER
+    assert mailboxes.key_of(OWNER, {mailboxes.CARD_KEY: f"{OWNER}::{WORK}"}) == f"{OWNER}::{WORK}"
+
+
+def test_an_added_mailbox_that_lost_its_sign_in_says_so_and_waits(
+    owner: Any, models: dict[str, Any], work: WorkInbox
+) -> None:
+    from openexecutive.delegation import mailboxes
+
+    work.profile_error = GmailAuthError("expired")
+    assert asyncio.run(inbox.scan_mailboxes(owner, now=NOW)) == {WORK: "needs_reconnect"}
+    [box] = mailboxes.checking_for(owner.id, OWNER)
+    assert box.status == "needs_reconnect"
+    assert inbox._MAILBOX_NEXT[(owner.id, WORK)] == NOW + inbox.AUTH_RECHECK
+
+
+def test_the_scheduler_finds_people_with_an_added_mailbox_to_check(
+    owner: Any, work: WorkInbox
+) -> None:
+    from openexecutive.delegation import mailboxes
+
+    assert inbox._mailboxes_due(NOW) == [owner.id]
+    inbox._MAILBOX_NEXT[(owner.id, WORK)] = NOW + timedelta(minutes=5)
+    assert inbox._mailboxes_due(NOW) == []
+    mailboxes.set_checking(owner.id, WORK, False)
+    assert inbox._mailboxes_due(NOW + timedelta(hours=1)) == []
+
+
+def test_an_added_mailbox_is_off_until_turned_on_and_on_again_starts_now(owner: Any, work: WorkInbox) -> None:
+    from openexecutive.delegation import mailboxes
+
+    [box] = mailboxes.checking_for(owner.id, OWNER)
+    assert box.watch_since == (NOW - timedelta(hours=1)).isoformat() and box.status == "waiting"
+    # On again while on: keeps when it started.
+    mailboxes.set_checking(owner.id, WORK, True, now=NOW.isoformat())
+    assert mailboxes.checking_for(owner.id, OWNER)[0].watch_since == box.watch_since
+    mailboxes.set_checking(owner.id, WORK, False)
+    assert mailboxes.checking_for(owner.id, OWNER) == []
+    mailboxes.set_checking(owner.id, WORK, True, now=NOW.isoformat())
+    assert mailboxes.checking_for(owner.id, OWNER)[0].watch_since == NOW.isoformat()
+
+
+def test_removing_an_added_mailbox_closes_its_cards_only(
+    owner: Any, models: dict[str, Any], work: WorkInbox
+) -> None:
+    from openexecutive.delegation import mailboxes
+
+    work.add(_msg("w1", "wt1", to=[WORK]))
+    asyncio.run(inbox.scan_mailboxes(owner, now=NOW))
+    first = FakeInbox()
+    first.add(_msg("m1", "t1"))
+    _scan(owner, first)
+    assert len(inbox.open_cards(owner.id)) == 2
+    assert inbox.close_mailbox_cards(owner, work.email) == 1
+    [left] = inbox.open_cards(owner.id)
+    assert mailboxes.CARD_KEY not in inbox.card_payload(left)
+
+
+def test_a_flagged_mailbox_that_is_gone_rests_instead_of_looping(
+    owner: Any, models: dict[str, Any], work: WorkInbox
+) -> None:
+    from openexecutive.delegation import gmail as gm
+
+    # Its sign-in file goes, but its Check for replies row stays.
+    gm.credential_path(work.email).unlink()
+    assert inbox._mailboxes_due(NOW) == [owner.id]
+    assert asyncio.run(inbox.scan_mailboxes(owner, now=NOW)) == {}
+    assert inbox._mailboxes_due(NOW + timedelta(minutes=1)) == []
+
+
+def test_one_email_in_two_of_their_mailboxes_is_answered_once(
+    db: Path, owner: Any, models: dict[str, Any], work: WorkInbox
+) -> None:
+    first = FakeInbox()
+    first.add(_msg("m1", "t1", cc=(WORK,)))
+    # The same email (same Message-ID), with the work mailbox's own ids.
+    copy_ = _msg("w9", "wt9", cc=(WORK,))
+    copy_.message_id_header = "<m1@x.example>"
+    work.add(copy_)
+    assert _scan(owner, first).drafted == 1
+    asyncio.run(inbox.scan_mailboxes(owner, now=NOW))
+    assert len(inbox.open_cards(owner.id)) == 1 and work.specs == []
+    assert _ledger(db)["w9"] == ("skipped", "copy_in_other_mailbox")
+
+
+def test_a_copy_left_for_later_or_skipped_elsewhere_still_gets_answered(
+    db: Path, owner: Any, models: dict[str, Any], work: WorkInbox
+) -> None:
+    # The first mailbox's copy is left for a later look; the work copy is
+    # answered, and the first one's retry then stands down.
+    first_copy = _msg("m1", "t1", cc=(WORK,))
+    inbox._claim(owner.id, first_copy, relation="contact", outcome=inbox.RETRY, now=NOW)
+    copy_ = _msg("w9", "wt9", cc=(WORK,))
+    copy_.message_id_header = first_copy.message_id_header
+    work.add(copy_)
+    asyncio.run(inbox.scan_mailboxes(owner, now=NOW))
+    assert len(work.specs) == 1
+    assert not inbox._claim(owner.id, first_copy, relation="contact", outcome=inbox.PROCESSING, now=NOW)
+    assert _ledger(db)["m1"] == ("skipped", "copy_in_other_mailbox")
+    # A skip for one mailbox's own reason doesn't hold the other copy.
+    other = _msg("m2", "t2")
+    elsewhere = _msg("w2", "wt2")
+    elsewhere.message_id_header = other.message_id_header
+    inbox._claim(owner.id, elsewhere, relation="", outcome=inbox.SKIPPED, reason="invite_added_mailbox", now=NOW)
+    assert inbox._claim(owner.id, other, relation="contact", outcome=inbox.PROCESSING, now=NOW)

@@ -34,6 +34,8 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
+from openexecutive.delegation import mailboxes
+
 logger = logging.getLogger(__name__)
 
 # Card payload keys.
@@ -429,9 +431,9 @@ async def _since_written(person: Any, payload: dict[str, Any], gmail: Any, now: 
     from openexecutive.delegation.reply_send import SendRefused, mailbox_ready
 
     email = normalize_email(str(person.email or ""))
-    client = await mailbox_ready(person, email, gmail)
+    client = await mailbox_ready(person, mailboxes.key_of(email, payload), gmail)
     try:
-        own = {email, *await client.send_as_addresses()}
+        own = {email, *mailboxes.own_addresses(email), *await client.send_as_addresses()}
         thread = await client.get_thread(str(payload.get("thread_id") or ""))
     except GmailError as exc:
         raise SendRefused(
@@ -546,6 +548,6 @@ async def send(
         draft_id = str(payload.get("draft_id") or "")
         if draft_id:
             # The person's own draft of it would only wait there unsent.
-            client = gmail if gmail is not None else gmail_for(normalize_email(person.email))
+            client = gmail if gmail is not None else gmail_for(mailboxes.key_of(person.email, payload))
             await card_drafts._delete_quietly(client, draft_id)
         return ""

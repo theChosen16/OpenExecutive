@@ -126,17 +126,23 @@ BROKEN = frozenset({"needs_reconnect", "mismatch"})
 async def _send(email: str, db_path: Path | None) -> None:
     from openexecutive.audit import log_event
     from openexecutive.audit.context import private_rows, rows_for_person
+    from openexecutive.delegation.gmail import key_mailbox, key_owner
     from openexecutive.people.store import find_person_by_email
     from openexecutive.scheduler import notices
 
     try:
-        person = find_person_by_email(email)
+        # ``email`` is the person's address, or an added mailbox's key
+        # (``person::mailbox``): the notice goes to the person either way,
+        # naming the added mailbox, and the record stays under the whole key.
+        person = find_person_by_email(key_owner(email))
         if person is None or person.archived:
             return
+        added = key_mailbox(email)
+        message = MESSAGE.replace("your mailbox", f"your mailbox {added}", 1) if added else MESSAGE
         rows = private_rows() if person.is_principal else rows_for_person(person.id)
         with rows:
             delivery = await notices.tell(
-                person, notices.Notice(notices.NEWS, "Your mailbox", MESSAGE, line=MESSAGE, label="Your mailbox"),
+                person, notices.Notice(notices.NEWS, "Your mailbox", message, line=message, label="Your mailbox"),
             )
     except Exception:
         logger.warning("sign_in_notice: couldn't send", exc_info=True)

@@ -3040,6 +3040,55 @@ export async function setInboxWatch(
   return res.json();
 }
 
+// Your mailboxes (Handled › Your email): your first one, then each you
+// added, each with its own name and Check for replies.
+export interface OwnMailbox {
+  id: string;
+  address: string;
+  provider: string;
+  name: string;
+  default: boolean;
+  first: boolean;
+  checking?: boolean;
+  status?: string | null;
+  status_message?: string | null;
+}
+
+export interface OwnMailboxes {
+  mailboxes: OwnMailbox[];
+  add_command: string;
+  outlook_add_command: string;
+}
+
+// null when the backend predates the list (404) or this viewer can't have it.
+export async function getMailboxes(signal?: AbortSignal): Promise<OwnMailboxes | null> {
+  const res = await fetch(`${API_BASE}/delegation/mailboxes`, { signal });
+  if (res.status === 403 || res.status === 404) return null;
+  if (!res.ok) throw await delegationError(res, "Couldn't load your mailboxes.");
+  return res.json();
+}
+
+export async function updateMailbox(
+  id: string,
+  update: { name?: string; default?: true; checking?: boolean },
+): Promise<OwnMailboxes> {
+  const res = await fetch(`${API_BASE}/delegation/mailboxes/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(update),
+  });
+  if (!res.ok) throw await delegationError(res, "Couldn't change that mailbox.");
+  delegationChanged();
+  return res.json();
+}
+
+export async function removeMailbox(id: string): Promise<OwnMailboxes> {
+  const res = await fetch(`${API_BASE}/delegation/mailboxes/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!res.ok) throw await delegationError(res, "Couldn't remove that mailbox.");
+  delegationChanged();
+  return res.json();
+}
+
 // Change a waiting reply's words before Send: on its card, and in your
 // mailbox's Drafts when it's there too. Sends nothing.
 export async function editReplyText(id: number, text: string): Promise<ReplyCard> {

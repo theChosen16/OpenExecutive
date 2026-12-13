@@ -114,7 +114,7 @@ def test_bad_aliases_are_refused_and_the_primary_dropped(roster: SimpleNamespace
     assert people_store.clean_aliases(
         [" x@a.com", "X@A.com", "", "anna@acme.com"], primary="anna@acme.com"
     ) == ["x@a.com"]
-    for bad in ["no-at-sign", "a@b", "a b@c.com", "<a@b.com>", "a@b.com, c@d.com"]:
+    for bad in ["no-at-sign", "a@b", "a b@c.com", "<a@b.com>", "a@b.com, c@d.com", "a::b@c.com"]:
         with pytest.raises(ValueError):
             people_store.clean_aliases([bad])
     with pytest.raises(ValueError):

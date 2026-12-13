@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import Icon from "@/components/Icon";
+import MailboxesCard from "@/components/settings/MailboxesCard";
 import { Check, ReachCard, useReachSave } from "@/components/settings/ReachCard";
 import SettingsCard from "@/components/settings/SettingsCard";
 import { LearnedSection } from "@/components/settings/TrainingCard";
@@ -239,6 +240,7 @@ export default function ActAsMeCard({
             )
           }
         />
+        {connected && <MailboxesCard />}
         {texts}
 
         {settings.calendar && (

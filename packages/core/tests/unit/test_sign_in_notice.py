@@ -89,3 +89,16 @@ async def test_a_sign_in_that_opens_another_mailbox_is_a_break_too(
     assert sign_in_notice.broken_since(OWNER, db_path=db) is not None
     await sign_in_notice.note(OWNER, "connected", db_path=db)
     assert sign_in_notice.broken_since(OWNER, db_path=db) is None
+
+
+async def test_an_added_mailbox_tells_its_person_and_is_recorded_apart(
+    tmp_path: Path, sent: list[tuple[Any, str]],
+) -> None:
+    db = tmp_path / "e.db"
+    key = f"{OWNER}::olivia@work.example"
+    assert await sign_in_notice.note(key, "needs_reconnect", db_path=db)
+    assert len(sent) == 1 and "your mailbox olivia@work.example needs connecting again" in sent[0][1]
+    # Its own record: the first mailbox breaking is told too.
+    assert sign_in_notice.broken_since(OWNER, db_path=db) is None
+    assert await sign_in_notice.note(OWNER, "needs_reconnect", db_path=db)
+    assert len(sent) == 2

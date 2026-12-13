@@ -23,7 +23,7 @@ from datetime import date
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from openexecutive.people import contact_info
 from openexecutive.people import registry as people_registry
@@ -49,6 +49,15 @@ router = APIRouter()
 # Request bodies
 # --------------------------------------------------------------------------- #
 
+def _no_colon(value: str | None) -> str | None:
+    """An address never holds a colon: one in a person's email would read as
+    a mailbox key (``person::mailbox``) where their own mailboxes are
+    reached. A plain format check, like the alias one."""
+    if value is not None and ":" in value:
+        raise ValueError("an email address can't contain a colon")
+    return value
+
+
 class PersonCreate(BaseModel):
     full_name: str = Field(min_length=1, max_length=200)
     role: str = Field(default="", max_length=200)
@@ -73,6 +82,8 @@ class PersonCreate(BaseModel):
     authority_scope: list[AuthorityScope] = Field(default_factory=list)
     availability: list[AvailabilityWindow] = Field(default_factory=list)
 
+    _email = field_validator("email")(_no_colon)
+
 
 class PersonPatch(BaseModel):
     full_name: str | None = Field(default=None, max_length=200)
@@ -96,6 +107,8 @@ class PersonPatch(BaseModel):
     department_slugs: list[str] | None = None
     authority_scope: list[AuthorityScope] | None = None
     availability: list[AvailabilityWindow] | None = None
+
+    _email = field_validator("email")(_no_colon)
 
 
 # --------------------------------------------------------------------------- #

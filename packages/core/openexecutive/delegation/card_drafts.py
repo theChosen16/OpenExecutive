@@ -33,6 +33,8 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
+from openexecutive.delegation import mailboxes
+
 logger = logging.getLogger(__name__)
 
 # The longest reply that can be typed on a card.
@@ -391,7 +393,7 @@ async def _remade(
     from openexecutive.memory.decision_ledger import update_open_payload
 
     old = str(payload.get("draft_id") or "")
-    email = normalize_email(person.email)
+    email = mailboxes.key_of(normalize_email(person.email), payload)
     client = gmail if gmail is not None else gmail_for(email)
     status = await gmail_status(email, gmail=client)
     if status != "connected":
@@ -670,7 +672,7 @@ async def _edit(
         # Executive, so it is made again from the card, words and files.
         return await _remade(instance, person, payload, changed, gmail, recipients)
     if draft_id:
-        email = normalize_email(person.email)
+        email = mailboxes.key_of(normalize_email(person.email), payload)
         client = gmail if gmail is not None else gmail_for(email)
         status = await gmail_status(email, gmail=client)
         if status != "connected":
