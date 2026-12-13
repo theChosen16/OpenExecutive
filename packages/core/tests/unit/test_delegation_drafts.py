@@ -45,7 +45,7 @@ def test_each_draft_is_one_row_of_ids(db: Path) -> None:
     # Ids and times only: never an address, a subject or text.
     assert cols == ["id", "person_id", "source", "thread_id", "draft_id", "message_id",
                     "sent_message_id", "created_at", "gone_at", "session_id", "replaced_by", "from_executive",
-                    "sent_at"]
+                    "sent_at", "mailbox_id"]
     assert row[1:7] == (1, "chat", "t1", "d1", "m-d1", None)
     with pytest.raises(ValueError):
         _record(1, "email", "t1", "d2")
@@ -143,6 +143,28 @@ class _Mailbox:
 PERSON = SimpleNamespace(id=1, email="owner@example.com")
 
 
+async def test_each_draft_is_looked_up_in_the_mailbox_it_was_saved_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    from openexecutive.delegation import gmail as gm
+    from openexecutive.delegation import mailboxes
+
+    work_id, gone_id = "a" * 16, "b" * 16
+    work_key = gm.mailbox_key(PERSON.email, "owner@work.example")
+    _record(1, drafts.SOURCE_CHAT, "t1", "d1")
+    drafts.record(1, source=drafts.SOURCE_CHAT, thread_id="t2", draft_id="d2", message_id="m-d2", now=NOW,
+                  mailbox_id=work_id)
+    drafts.record(1, source=drafts.SOURCE_CHAT, thread_id="t3", draft_id="d3", message_id="m-d3", now=NOW,
+                  mailbox_id=gone_id)  # a mailbox removed since
+    assert drafts.get_row(2).mailbox_id == work_id  # type: ignore[union-attr]
+    monkeypatch.setattr(
+        mailboxes, "key_by_id", lambda pid, email, box: work_key if box == work_id else ("" if box else PERSON.email),
+    )
+    first, work = _Mailbox(present={"d1"}), _Mailbox(present=set())
+    opened: list[str] = []
+    monkeypatch.setattr(gm, "gmail_for", lambda key: opened.append(key) or work)
+    assert await drafts.settle_waiting(PERSON, now=NOW, gmail=first) == 1
+    assert first.asked == ["d1"] and work.asked == ["d2"] and opened == [work_key]
+
+
 async def test_a_chat_draft_sent_in_gmail_stops_waiting() -> None:
     _record(1, drafts.SOURCE_CHAT, "t1", "d1")
     _record(1, drafts.SOURCE_CHAT, None, "d2")
@@ -212,6 +234,32 @@ async def test_a_reply_draft_stops_waiting_once_they_answered_in_the_thread() ->
     left = drafts._waiting(1, NOW - timedelta(days=1), None)
     assert [draft_id for _, draft_id in left] == ["d2"]
     assert (1, answered) not in drafts._seen
+
+
+async def test_a_draft_in_an_added_mailbox_stops_waiting_once_they_answered_from_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openexecutive.delegation import gmail as gm
+    from openexecutive.delegation import mailboxes
+
+    box_id, work = "a" * 16, "owner@work.example"
+    key = gm.mailbox_key(PERSON.email, work)
+    drafts.record(1, source=drafts.SOURCE_CHAT, thread_id="t1", draft_id="d1", message_id="m-d1",
+                  now=NOW - timedelta(hours=3), mailbox_id=box_id)
+    after = (NOW - timedelta(hours=1)).isoformat()
+
+    class Box:
+        async def get_draft(self, draft_id: str) -> Any:
+            return SimpleNamespace(draft_id=draft_id, message=None)
+
+        async def get_thread(self, thread_id: str) -> Any:
+            # They answered from the Work address themselves.
+            return SimpleNamespace(messages=[SimpleNamespace(from_addr=work, labels=["SENT"], received_at=after)])
+
+    monkeypatch.setattr(mailboxes, "key_by_id", lambda pid, email, b: key if b == box_id else email)
+    monkeypatch.setattr(gm, "gmail_for", lambda k: Box())
+    assert await drafts.settle_waiting(PERSON, now=NOW) == 1
+    assert drafts._waiting(1, NOW - timedelta(days=1), None) == []
 
 
 async def test_one_persons_pass_keeps_anothers_details() -> None:
@@ -335,7 +383,7 @@ def test_an_older_table_gets_the_gone_at_and_session_id_columns(tmp_path: Path) 
         )
         ensure_schema(conn)
         cols = [r[1] for r in conn.execute("PRAGMA table_info(delegation_drafts)")]
-    assert cols[-5:] == ["gone_at", "session_id", "replaced_by", "from_executive", "sent_at"]
+    assert cols[-6:] == ["gone_at", "session_id", "replaced_by", "from_executive", "sent_at", "mailbox_id"]
 
 
 def test_open_chat_drafts_by_thread_or_conversation() -> None:

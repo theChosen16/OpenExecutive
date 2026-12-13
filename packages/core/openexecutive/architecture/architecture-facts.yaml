@@ -12148,6 +12148,15 @@ delegation:
     (copy_in_other_mailbox). DELETE closes the removed mailbox's open cards
     (inbox.close_mailbox_cards, mailbox_removed); flagged-but-gone mailboxes
     rest the interval (_flagged/_rest).
+    Chat: ghostwrite_email and the mail reads take an optional "mailbox"
+    (name/address/id via mailboxes.resolve; none = default for a new email, first for replies/reads; unknown = error
+    listing theirs; _writer/_which_mailbox). search_my_email with several
+    and none named searches each (_every_mailbox) and labels threads with
+    "mailbox". delegation_drafts.mailbox_id (schema._add_draft_mailbox) keeps
+    an added mailbox's id, never an address (mailboxes.id_of / key_by_id);
+    send_chat_draft, the chat draft card, settle_waiting (per mailbox) and
+    redrafts (_same_mailbox) open that mailbox. my_calendar, what_came_in,
+    read_before stay first-mailbox.
     Web: MailboxesCard on Handled > Your email. Chat drafts, mail tools,
     From choice still use the first mailbox.
   invites: |

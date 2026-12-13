@@ -198,7 +198,7 @@ OWN_FIELDS: dict[str, dict[str, str | None]] = {
     "forget_fact": {"about": "About", "rationale": "Why", "source_quote": "You said"},
     "ghostwrite_email": {
         "intent": "What to write", "find": "Reply to", "reply_all": "Reply to all", "forward": "Forward",
-        "files": "Attach", "drive_files": "Attach from Drive", "replaces": None,
+        "files": "Attach", "drive_files": "Attach from Drive", "replaces": None, "mailbox": "From mailbox",
     },
     "keep_figure": {"figure": "Figure", "source": "From", "as_of": "As of", "life": "Good for"},
     "leave_out_of_brief": {"item": "Leave out", "source_quote": "You said"},
@@ -236,7 +236,7 @@ OWN_FIELDS: dict[str, dict[str, str | None]] = {
     "run_script": {"script": "Script", "save_as": "Save as", "tool": "Saved script", "inputs": "Inputs"},
     "run_workflow": {"workflow": "Workflow", "inputs": "Inputs"},
     "save_file": {"file": "File", "folder": "Folder"},
-    "save_my_email_attachment": {"index": None},
+    "save_my_email_attachment": {"index": None, "mailbox": "Mailbox"},
     "save_workflow": {"definition": "Steps", "confirm_token": None, "overwrite": "Replace the saved one"},
     "schedule_followup": {
         "channel": None, "channel_ref": None, "intent": None, "repeat": None, "until": None, "department": None,

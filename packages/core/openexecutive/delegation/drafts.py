@@ -88,19 +88,23 @@ def record(
     message_id: str,
     now: datetime,
     session_id: str | None = None,
+    mailbox_id: str | None = None,
     db_path: Path | None = None,
 ) -> int:
     """Store a draft just saved in ``person_id``'s Gmail; returns its row id.
-    ``session_id``: the conversation a chat draft was written in."""
+    ``session_id``: the conversation a chat draft was written in;
+    ``mailbox_id``: the added mailbox it was saved in, by id (none for their
+    first)."""
     if source not in _SOURCES:
         raise ValueError(f"unknown draft source {source!r}")
     conn = _connect(db_path)
     try:
         cur = conn.execute(
             f"INSERT INTO {DRAFTS_TABLE} "  # noqa: S608 — constant table name
-            "(person_id, source, thread_id, draft_id, message_id, created_at, session_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (person_id, source, thread_id, draft_id, message_id, now.isoformat(), session_id or None),
+            "(person_id, source, thread_id, draft_id, message_id, created_at, session_id, mailbox_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (person_id, source, thread_id, draft_id, message_id, now.isoformat(), session_id or None,
+             mailbox_id or None),
         )
         conn.commit()
         return int(cur.lastrowid or 0)
@@ -212,6 +216,9 @@ class DraftRow:
     replaced_by: int | None = None
     # Switched on its card to go from the Executive (``chat_draft_card.switch``).
     from_executive: bool = False
+    # The added mailbox it was saved in, by id (``mailboxes.key_by_id``);
+    # empty for their first one.
+    mailbox_id: str = ""
 
 
 def get_row(row_id: int, *, db_path: Path | None = None) -> DraftRow | None:
@@ -220,7 +227,7 @@ def get_row(row_id: int, *, db_path: Path | None = None) -> DraftRow | None:
     try:
         row = conn.execute(
             "SELECT id, person_id, source, thread_id, draft_id, message_id, sent_message_id, "
-            f"created_at, gone_at, replaced_by, from_executive FROM {DRAFTS_TABLE} WHERE id = ?",  # noqa: S608 — constant table name
+            f"created_at, gone_at, replaced_by, from_executive, mailbox_id FROM {DRAFTS_TABLE} WHERE id = ?",  # noqa: S608 — constant table name
             (row_id,),
         ).fetchone()
     finally:
@@ -233,6 +240,7 @@ def get_row(row_id: int, *, db_path: Path | None = None) -> DraftRow | None:
         created_at=str(row[7] or ""), gone_at=str(row[8] or ""),
         replaced_by=int(row[9]) if row[9] is not None else None,
         from_executive=bool(row[10]),
+        mailbox_id=str(row[11] or ""),
     )
 
 
@@ -263,7 +271,7 @@ def open_chat_drafts(
         return []
     sql = (
         "SELECT id, person_id, source, thread_id, draft_id, message_id, sent_message_id, "
-        f"created_at, gone_at FROM {DRAFTS_TABLE} "  # noqa: S608 — constant table name
+        f"created_at, gone_at, mailbox_id FROM {DRAFTS_TABLE} "  # noqa: S608 — constant table name
         f"WHERE source = ? AND ({' OR '.join(which)}) "
         "AND sent_message_id IS NULL AND gone_at IS NULL"
     )
@@ -281,7 +289,7 @@ def open_chat_drafts(
         DraftRow(
             id=int(r[0]), person_id=int(r[1]), source=str(r[2] or ""), thread_id=str(r[3] or ""),
             draft_id=str(r[4] or ""), message_id=str(r[5] or ""), sent_message_id=str(r[6] or ""),
-            created_at=str(r[7] or ""), gone_at=str(r[8] or ""),
+            created_at=str(r[7] or ""), gone_at=str(r[8] or ""), mailbox_id=str(r[9] or ""),
         )
         for r in rows
     ]
@@ -295,7 +303,7 @@ def open_chat_drafts_of(
     ``_SETTLE_MAX``)."""
     sql = (
         "SELECT id, person_id, source, thread_id, draft_id, message_id, sent_message_id, "
-        f"created_at, gone_at FROM {DRAFTS_TABLE} "  # noqa: S608 — constant table name
+        f"created_at, gone_at, mailbox_id FROM {DRAFTS_TABLE} "  # noqa: S608 — constant table name
         "WHERE source = ? AND person_id = ? AND created_at >= ? "
         "AND sent_message_id IS NULL AND gone_at IS NULL"
     )
@@ -314,7 +322,7 @@ def open_chat_drafts_of(
         DraftRow(
             id=int(r[0]), person_id=int(r[1]), source=str(r[2] or ""), thread_id=str(r[3] or ""),
             draft_id=str(r[4] or ""), message_id=str(r[5] or ""), sent_message_id=str(r[6] or ""),
-            created_at=str(r[7] or ""), gone_at=str(r[8] or ""),
+            created_at=str(r[7] or ""), gone_at=str(r[8] or ""), mailbox_id=str(r[9] or ""),
         )
         for r in rows
     ]
@@ -441,19 +449,23 @@ def _waiting(person_id: int, since: datetime, db_path: Path | None) -> list[tupl
 
 def _waiting_rows(
     person_id: int, since: datetime, db_path: Path | None
-) -> list[tuple[int, str, str, str, bool]]:
+) -> list[tuple[int, str, str, str, bool, str]]:
     """``(row id, draft id, created_at, thread id or "", from the
-    Executive)``, newest first."""
+    Executive, added mailbox id or "")``, newest first."""
     where, params = _waiting_sql(person_id, since)
     conn = _connect(db_path)
     try:
         rows = conn.execute(
-            f"SELECT id, draft_id, created_at, thread_id, from_executive {where} ORDER BY id DESC LIMIT ?",  # noqa: S608
+            f"SELECT id, draft_id, created_at, thread_id, from_executive, mailbox_id {where} "  # noqa: S608
+            "ORDER BY id DESC LIMIT ?",
             (*params, _SETTLE_MAX),
         ).fetchall()
     finally:
         conn.close()
-    return [(int(r[0]), str(r[1] or ""), str(r[2] or ""), str(r[3] or ""), bool(r[4])) for r in rows]
+    return [
+        (int(r[0]), str(r[1] or ""), str(r[2] or ""), str(r[3] or ""), bool(r[4]), str(r[5] or ""))
+        for r in rows
+    ]
 
 
 def waiting_drafts(
@@ -463,7 +475,7 @@ def waiting_drafts(
     newest first, each with who it goes to and its subject when a settle
     pass has read them (empty until one has)."""
     out = []
-    for row_id, _, created_at, thread_id, from_executive in _waiting_rows(person_id, since, db_path):
+    for row_id, _, created_at, thread_id, from_executive, _key in _waiting_rows(person_id, since, db_path):
         to, subject = _seen.get((person_id, row_id), ((), ""))
         out.append(WaitingDraft(
             created_at=created_at, to=to, subject=subject, row_id=row_id, thread_id=thread_id,
@@ -562,22 +574,43 @@ async def settle_waiting(
         _seen.pop(key, None)
     if not waiting:
         return 0  # no mailbox call on a day with no chat drafts
-    from openexecutive.delegation.gmail import GmailError, gmail_for
+    from openexecutive.delegation import mailboxes
+    from openexecutive.delegation.gmail import gmail_for
+
+    # Each draft is looked up in the mailbox it was saved in: their first
+    # one (``gmail``, when handed in), then each added one with a draft.
+    gone = 0
+    for box_id in sorted({row[5] for row in waiting}):
+        mailbox = mailboxes.key_by_id(pid, email, box_id)
+        if not mailbox:
+            continue  # a mailbox no longer on their list: nothing to look in
+        client = gmail if gmail is not None and not box_id else gmail_for(mailbox)
+        rows = [row for row in waiting if row[5] == box_id]
+        gone += await _settle_rows(pid, mailbox, client, rows, now, db_path)
+    return gone
+
+
+async def _settle_rows(
+    pid: int, own: str, client: Any, waiting: list[tuple[int, str, str, str, bool, str]],
+    now: datetime, db_path: Path | None,
+) -> int:
+    """``settle_waiting`` for the drafts of one mailbox (``client``, whose
+    key ``own`` says which of their addresses is theirs there)."""
+    from openexecutive.delegation.gmail import GmailError
     from openexecutive.delegation.gmail import valid_id as gmail_id
 
-    client = gmail if gmail is not None else gmail_for(email)
     # Outlook ids are longer than Gmail's: ask the client which it takes.
     valid_id = getattr(client, "valid_id", gmail_id)
     gone = 0
     # Still in their Drafts: (row id, created_at, every recipient, subject).
     present: list[tuple[int, str, tuple[str, ...], str]] = []
-    for row_id, draft_id, created_at, thread_id, _from in waiting:
+    for row_id, draft_id, created_at, thread_id, _from, _key in waiting:
         if not valid_id(draft_id):
             continue  # nothing to look up
         try:
             found = await client.get_draft(draft_id)
             if found is not None and not (
-                valid_id(thread_id) and await _answered_since(client, thread_id, email, created_at)
+                valid_id(thread_id) and await _answered_since(client, thread_id, own, created_at)
             ):
                 message = getattr(found, "message", None)
                 recipients = [*getattr(message, "to", []), *getattr(message, "cc", [])]

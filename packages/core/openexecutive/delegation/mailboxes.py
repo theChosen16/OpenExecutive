@@ -30,6 +30,7 @@ import json
 import logging
 import re
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -54,7 +55,7 @@ _ID = re.compile(r"^[0-9a-f]{16}$")
 CARD_KEY = "mailbox_key"
 
 
-def key_of(person_email: str | None, payload: dict[str, object] | None) -> str:
+def key_of(person_email: str | None, payload: Mapping[str, object] | None) -> str:
     """The mailbox a card's ``payload`` was made from: its ``CARD_KEY`` when
     that is one of ``person_email``'s own mailboxes, else their first one.
     A key naming anyone else is never followed."""
@@ -77,7 +78,7 @@ def card_field(client: object, person_email: str | None) -> dict[str, str]:
     return {CARD_KEY: key} if mail.key_mailbox(key) else {}
 
 
-def from_mailbox(payload: dict[str, object] | None, client: object, person_email: str | None) -> bool:
+def from_mailbox(payload: Mapping[str, object] | None, client: object, person_email: str | None) -> bool:
     """Whether a card was made from the mailbox ``client`` opens."""
     return key_of(person_email, payload) == client_key(client, person_email)
 
@@ -242,6 +243,59 @@ def default_for(
         (box for box in list_for(person_id, person_email, directory=directory, db_path=db_path) if box.default),
         None,
     )
+
+
+def resolve(
+    person_id: int,
+    person_email: str | None,
+    wanted: str | None,
+    *,
+    directory: Path | None = None,
+    db_path: Path | None = None,
+) -> Mailbox | None:
+    """The person's mailbox ``wanted`` names, by its name, its address or its
+    id (any case); with nothing named, the default one. None when nothing
+    of theirs matches."""
+    boxes = list_for(person_id, person_email, directory=directory, db_path=db_path)
+    said = " ".join((wanted or "").split()).lower()
+    if not said:
+        return next((box for box in boxes if box.default), None)
+    return next(
+        (box for box in boxes if said in {box.name.lower(), box.address, box.id} - {""}),
+        None,
+    )
+
+
+def key_by_id(person_id: int, person_email: str | None, mailbox_id: str | None) -> str:
+    """The key of the person's added mailbox ``mailbox_id`` (a draft row
+    keeps its id, never its address); their first one for none. "" for an
+    id no longer on their list: its draft is in a mailbox not connected
+    now, never to be looked for in another."""
+    owner = mail.normalize_email(person_email)
+    if not mailbox_id:
+        return owner
+    box = find(person_id, owner, mailbox_id)
+    return box.key if box is not None else ""
+
+
+def id_of(key: str) -> str:
+    """What a draft row keeps for the mailbox ``key`` opens: an added
+    mailbox's id, nothing for a first one."""
+    added = mail.key_mailbox(key)
+    return mail.email_key(added) if added else ""
+
+
+def several(person_email: str | None, *, directory: Path | None = None) -> bool:
+    """Whether the person has more than one mailbox (so naming which one
+    means something)."""
+    owner = mail.normalize_email(person_email)
+    return bool(owner) and len(_found(owner, directory=directory)) > 1
+
+
+def label_for(person_id: int, person_email: str | None, key: str) -> str:
+    """How a mailbox is named to the person: its name, else its address."""
+    box = next((b for b in list_for(person_id, person_email) if b.key == key), None)
+    return box.label if box is not None else mail.mailbox_of(key)
 
 
 def own_addresses(person_email: str | None, *, directory: Path | None = None) -> set[str]:

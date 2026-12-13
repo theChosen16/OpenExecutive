@@ -254,6 +254,37 @@ def test_add_never_lands_on_the_first_mailbox(creds: Path, script_name: str) -> 
     assert script.add_conflict(creds, EMAIL, HOME) == ""
 
 
+def test_a_mailbox_is_picked_by_name_address_or_id_else_the_default(creds: Path) -> None:
+    _google(creds, None)
+    _google(creds, WORK, added=True)
+    mailboxes.rename(1, WORK, "Work")
+    work = gm.mailbox_key(EMAIL, WORK)
+    assert mailboxes.resolve(1, EMAIL, " work ").key == work  # type: ignore[union-attr]
+    assert mailboxes.resolve(1, EMAIL, WORK).key == work  # type: ignore[union-attr]
+    assert mailboxes.resolve(1, EMAIL, gm.email_key(WORK)).key == work  # type: ignore[union-attr]
+    assert mailboxes.resolve(1, EMAIL, "").key == EMAIL  # type: ignore[union-attr]
+    assert mailboxes.resolve(1, EMAIL, "Home") is None
+    # Another person's names never match.
+    assert mailboxes.resolve(2, EMAIL, "work") is None
+    assert mailboxes.several(EMAIL) and not mailboxes.several("ben@co.example")
+    assert mailboxes.label_for(1, EMAIL, work) == "Work"
+    assert mailboxes.label_for(1, EMAIL, EMAIL) == EMAIL
+
+
+def test_a_draft_row_keeps_the_mailbox_id_and_finds_its_key_again(creds: Path) -> None:
+    _google(creds, None)
+    _google(creds, WORK, added=True)
+    work = gm.mailbox_key(EMAIL, WORK)
+    assert mailboxes.id_of(EMAIL) == ""
+    assert mailboxes.id_of(work) == gm.email_key(WORK)
+    assert mailboxes.key_by_id(1, EMAIL, mailboxes.id_of(work)) == work
+    assert mailboxes.key_by_id(1, EMAIL, None) == EMAIL
+    # A mailbox removed since, or an id that is not one, opens none: never
+    # their first instead.
+    assert mailboxes.key_by_id(1, EMAIL, gm.email_key(HOME)) == ""
+    assert mailboxes.key_by_id(1, EMAIL, "../x") == ""
+
+
 def test_find_takes_only_an_id() -> None:
     assert mailboxes.find(1, EMAIL, "../etc") is None
 

@@ -338,3 +338,13 @@ def test_a_resumed_run_stays_private(people, monkeypatch: pytest.MonkeyPatch) ->
 
     assert asyncio.run(resumer._execute_resume({"run_id": "r1"}, "c1")) is True
     assert seen == [(True, owner_id, owner_id)]
+
+
+def test_a_workflow_is_not_offered_a_mailbox_choice() -> None:
+    """A workflow reads its creator's first mailbox only, so its tools never
+    advertise the chat's `mailbox` argument (and chat's keep it)."""
+    from openexecutive.orchestrator.mail_read_tools import MAIL_READ_TOOLS
+
+    for _name, _description, schema, _handler in workflow_reads.specs().values():
+        assert "mailbox" not in schema.get("properties", {})
+    assert any("mailbox" in t["input_schema"]["properties"] for t in MAIL_READ_TOOLS)

@@ -86,6 +86,51 @@ def test_it_sends_the_draft_as_written_and_records_it(db: Path, owner: Any) -> N
     assert mailbox.sent == ["d1"]
 
 
+def test_a_draft_saved_in_an_added_mailbox_is_shown_and_sent_from_it(
+    db: Path, owner: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    from openexecutive.delegation import chat_draft_card, mailboxes
+    from openexecutive.delegation import gmail as gm
+
+    mailbox, row = _chat_draft(owner)
+    box_id, work = "c" * 16, gm.mailbox_key(OWNER, "olivia@work.example")
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE delegation_drafts SET mailbox_id = ? WHERE id = ?", (box_id, row))
+    monkeypatch.setattr(mailboxes, "key_by_id", lambda pid, email, b: work if b == box_id else email)
+    opened: list[str] = []
+    checked: list[str] = []
+
+    async def status(key: str, *, gmail: Any = None) -> str:
+        checked.append(key)
+        return "connected"
+
+    monkeypatch.setattr(gm, "gmail_for", lambda key: opened.append(key) or mailbox)
+    monkeypatch.setattr(gm, "gmail_status", status)
+    shown = asyncio.run(chat_draft_card.state(owner, row, caller=LOCAL, now=NOW))
+    assert shown["status"] == chat_draft_card.OPEN
+    sent = asyncio.run(send_chat_draft(owner, row, caller=LOCAL, now=NOW + timedelta(minutes=10)))
+    assert sent == "sent-d1" and mailbox.sent == ["d1"]
+    assert opened and set(opened) == {work} and set(checked) == {work}
+
+
+def test_a_draft_whose_mailbox_is_gone_is_never_looked_for_in_another(db: Path, owner: Any) -> None:
+    import sqlite3
+
+    from openexecutive.delegation import chat_draft_card
+
+    mailbox, row = _chat_draft(owner)
+    with sqlite3.connect(db) as conn:  # saved in an added mailbox since removed
+        conn.execute("UPDATE delegation_drafts SET mailbox_id = ? WHERE id = ?", ("c" * 16, row))
+    assert _refused(owner, row, mailbox).code == "gmail_not_connected"
+    with pytest.raises(SendRefused):
+        asyncio.run(chat_draft_card.state(owner, row, caller=LOCAL, gmail=mailbox, now=NOW))
+    # Its row stays waiting: it is still in that mailbox if they reconnect it.
+    fresh = drafts.get_row(row)
+    assert fresh is not None and not fresh.gone_at and mailbox.sent == []
+
+
 def test_one_sent_before_sent_at_was_kept_still_counts(db: Path, owner: Any) -> None:
     """A chat draft sent before ``sent_at`` existed has only the moment its
     send was claimed: it still shows as sent then. One that left their Drafts

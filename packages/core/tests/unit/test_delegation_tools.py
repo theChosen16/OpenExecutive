@@ -474,6 +474,159 @@ def test_a_saved_draft_names_its_row(roster: SimpleNamespace, composer: list[str
     assert row is not None and row.source == drafts.SOURCE_CHAT and row.thread_id == "t1"
 
 
+WORK = "olivia@work.example"
+
+
+def _added_mailbox(monkeypatch: pytest.MonkeyPatch, opened: list[str], *, default_work: bool = True) -> str:
+    """Their added mailbox WORK, named "Work": the key the tools open."""
+    from openexecutive.delegation import gmail as gm
+    from openexecutive.delegation import mailboxes
+
+    key = gm.mailbox_key(OWNER, WORK)
+    work = SimpleNamespace(key=key, name="Work", address=WORK, label="Work", first=False)
+    first = SimpleNamespace(key=OWNER, name="", address=OWNER, label=OWNER, first=True)
+
+    def resolve(person_id: int, email: str | None, wanted: str | None) -> Any:
+        said = (wanted or "").strip().lower()
+        if not said:
+            return work if default_work else first  # where their new emails start
+        return work if said in {"work", WORK} else None
+
+    def client(k: str) -> FakeMailbox:
+        opened.append(k)
+        return FakeMailbox(opened=gm.mailbox_of(k))
+
+    monkeypatch.setattr(mailboxes, "resolve", resolve)
+    monkeypatch.setattr(mailboxes, "list_for", lambda *a, **k: [first, work])
+    monkeypatch.setattr(mailboxes, "several", lambda *a, **k: True)
+    monkeypatch.setattr(mailboxes, "label_for", lambda pid, email, k: "Work" if k == key else OWNER)
+    monkeypatch.setattr(
+        mailboxes, "key_by_id", lambda pid, email, b: key if b == gm.email_key(WORK) else ("" if b else email),
+    )
+    monkeypatch.setattr(gm, "gmail_for", client)
+    return key
+
+
+def _live_session() -> Session:
+    """Offered with a mailbox, then left to open their own by its key (as a
+    real turn does, with no test client)."""
+    session = _session(FakeMailbox(), "write to Dana as me")
+    session.delegation_override = DelegationOverride(enabled=True, gmail=None, person=_owner())
+    return session
+
+
+def test_a_draft_is_written_in_the_mailbox_they_name(
+    roster: SimpleNamespace, composer: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openexecutive.delegation import drafts
+    from openexecutive.delegation import gmail as gm
+
+    opened: list[str] = []
+    key = _added_mailbox(monkeypatch, opened)
+    result = _run(_live_session(), {"intent": "Yes to Oct 5.", "to": [DANA], "mailbox": "work"})
+    assert result["status"] == "drafted", result
+    assert opened == [key] and result["mailbox"] == "Work"
+    row = drafts.get_row(result["draft_row"])
+    assert row is not None and row.mailbox_id == gm.email_key(WORK)
+
+
+def test_a_reply_in_an_added_mailbox_knows_their_own_messages_there(
+    roster: SimpleNamespace, composer: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openexecutive.delegation import gmail as gm
+
+    opened: list[str] = []
+    key = _added_mailbox(monkeypatch, opened)
+    work = FakeMailbox(opened=WORK)
+    work.threads["t1"].messages[0].to = [WORK, "pat@northpeak.example"]
+    work.threads["t1"].messages.append(_msg(2, WORK, "Checking with the team.", labels=["SENT"]))
+    monkeypatch.setattr(gm, "gmail_for", lambda k: opened.append(k) or work)
+    result = _run(_live_session(), {"intent": "Yes to Oct 5.", "thread_id": "t1", "reply_all": True, "mailbox": "Work"})
+    assert result["status"] == "drafted", result
+    assert opened == [key]
+    spec = work.drafts[0]
+    # Their own later message in Work is theirs: the reply goes to Dana, and
+    # never copies their own Work address.
+    assert spec.to == [DANA] and WORK not in spec.cc and "pat@northpeak.example" in spec.cc
+    assert "you_replied_last" in result["flags"]
+
+
+def test_a_card_turn_on_an_added_mailbox_records_its_drafts_there(
+    roster: SimpleNamespace, composer: list[str],
+) -> None:
+    from openexecutive.delegation import drafts
+    from openexecutive.delegation import gmail as gm
+
+    work = FakeMailbox(opened=WORK)
+    work.email = gm.mailbox_key(OWNER, WORK)  # type: ignore[attr-defined]  # as gmail_for's clients keep it
+    result = _run(_session(work), {"intent": "Yes to Oct 5.", "thread_id": "t1"})
+    assert result["status"] == "drafted", result
+    row = drafts.get_row(result["draft_row"])
+    assert row is not None and row.mailbox_id == gm.email_key(WORK)
+
+
+def test_a_redraft_stays_in_the_mailbox_of_the_draft_it_replaces(
+    roster: SimpleNamespace, composer: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openexecutive.delegation import drafts
+
+    opened: list[str] = []
+    key = _added_mailbox(monkeypatch, opened, default_work=False)
+    session = _live_session()
+    first = _run(session, {"intent": "Yes to Oct 5.", "to": [DANA], "mailbox": "Work"})
+    assert first["status"] == "drafted" and opened == [key]
+    opened.clear()
+    from openexecutive.delegation import redrafts
+
+    asked: list[str] = []
+
+    async def named(pid: int, email: str, client: Any, words: str, now: Any = None) -> str:
+        asked.append(words)
+        return key  # the draft "Dana" names is in Work
+
+    monkeypatch.setattr(redrafts, "named_mailbox", named)
+    redo = _run(session, {"intent": "Shorter.", "to": [DANA], "replaces": "Dana"})
+    assert redo["status"] == "drafted", redo
+    assert asked == ["Dana"]
+    # Opened first in their default, then moved to Work, where the draft it
+    # replaces is: the new one keeps that From.
+    assert opened[-1] == key and redo["mailbox"] == "Work"
+    row = drafts.get_row(redo["draft_row"])
+    assert row is not None and row.mailbox_id == drafts.get_row(first["draft_row"]).mailbox_id  # type: ignore[union-attr]
+
+
+def test_a_mailbox_they_do_not_have_is_refused_naming_theirs(
+    roster: SimpleNamespace, composer: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opened: list[str] = []
+    _added_mailbox(monkeypatch, opened)
+    result = _run(_live_session(), {"intent": "Yes to Oct 5.", "to": [DANA], "mailbox": "Home"})
+    assert "draft_row" not in result and opened == []
+    assert "Work (olivia@work.example)" in result["error"] and OWNER in result["error"]
+
+
+def test_with_no_mailbox_named_a_new_email_starts_in_their_default_and_a_reply_in_their_first(
+    roster: SimpleNamespace, composer: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openexecutive.delegation import drafts
+
+    opened: list[str] = []
+    key = _added_mailbox(monkeypatch, opened)
+    new = _run(_live_session(), {"intent": "Yes to Oct 5.", "to": [DANA]})
+    assert new["status"] == "drafted", new
+    assert opened == [key] and new["mailbox"] == "Work"
+    opened.clear()
+    reply = _run(_live_session(), {"intent": "Yes to Oct 5.", "thread_id": "t1"})
+    assert reply["status"] == "drafted", reply
+    assert opened == [OWNER] and reply["mailbox"] == OWNER
+    opened.clear()
+    forward = _run(_live_session(), {"intent": "FYI.", "forward": "t1", "to": [DANA]})
+    assert forward["status"] == "drafted", forward
+    assert opened == [OWNER]
+    row = drafts.get_row(reply["draft_row"])
+    assert row is not None and not row.mailbox_id
+
+
 class DraftingMailbox(FakeMailbox):
     """Keeps each draft it saves, so a redraft can find and delete the last."""
 

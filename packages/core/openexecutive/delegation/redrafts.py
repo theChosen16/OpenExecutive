@@ -33,7 +33,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from openexecutive.delegation import drafts
+from openexecutive.delegation import drafts, mailboxes
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +110,26 @@ def _audit(person_id: int, summary: str, outcomes: list[str]) -> None:
         logger.warning("redrafts: couldn't audit", exc_info=True)
 
 
+def _same_mailbox(client: Any, row: drafts.DraftRow) -> bool:
+    """Whether ``row``'s draft was saved in the mailbox ``client`` opens: a
+    redraft only ever takes out drafts in its own mailbox."""
+    from openexecutive.delegation.mailboxes import id_of
+
+    return row.mailbox_id == id_of(str(getattr(client, "email", "") or ""))
+
+
+def _row_client(person_id: int, row: drafts.DraftRow) -> Any:
+    """A client for the mailbox ``row``'s draft was saved in, or None when
+    that mailbox isn't on their list now."""
+    from openexecutive.delegation.gmail import gmail_for, normalize_email
+    from openexecutive.people.store import get_person
+
+    person = get_person(person_id)
+    email = normalize_email(getattr(person, "email", "") or "")
+    key = mailboxes.key_by_id(person_id, email, row.mailbox_id) if email else ""
+    return gmail_for(key) if key else None
+
+
 async def replace_earlier(
     person_id: int,
     client: Any,
@@ -138,7 +158,7 @@ async def replace_earlier(
     wanted = {a.strip().lower() for a in to if a.strip()}
     outcomes: list[str] = []
     for row in rows:
-        if row.person_id != person_id:
+        if row.person_id != person_id or not _same_mailbox(client, row):
             continue
         readable, found = await _read(client, row)
         if not readable:
@@ -197,9 +217,14 @@ async def clear_after_send(
         if not email:
             continue
         mine = client is not None and client_person_id in (None, person_id)
-        mailbox = client if mine else gmail_for(email)
+        first = client if mine else gmail_for(email)
         outcomes: list[str] = []
         for row in (r for r in rows if r.person_id == person_id):
+            # Each draft is read in the mailbox it was saved in.
+            key = mailboxes.key_by_id(person_id, email, row.mailbox_id) if row.mailbox_id else email
+            if not key:
+                continue  # its mailbox isn't connected now: left as it is
+            mailbox = first if not row.mailbox_id else gmail_for(key)
             readable, found = await _read(mailbox, row)
             if not readable:
                 continue
@@ -232,6 +257,31 @@ def _names_draft(words: str, message: Any) -> bool:
     return all(t in hay for t in terms)
 
 
+async def named_mailbox(person_id: int, email: str, client: Any, words: str, now: datetime | None = None) -> str:
+    """The key of the mailbox holding the one open chat draft ``words``
+    name (as ``replace_named`` would find it; ``client`` opens their first
+    mailbox), or "" when the words name none or more than one."""
+    from openexecutive.delegation.mailboxes import key_by_id
+
+    now = now or datetime.now(UTC)
+    if not words.strip():
+        return ""
+    try:
+        rows = drafts.open_chat_drafts_of(person_id, since=now - timedelta(days=NAMED_DAYS))
+    except Exception:
+        logger.warning("redrafts: couldn't read the open drafts", exc_info=True)
+        return ""
+    keys: list[str] = []
+    for row in rows:
+        box = client if not row.mailbox_id else _row_client(person_id, row)
+        if box is None:
+            continue
+        readable, found = await _read(box, row)
+        if readable and found is not None and _names_draft(words, found.message):
+            keys.append(key_by_id(person_id, email, row.mailbox_id))
+    return keys[0] if len(keys) == 1 else ""
+
+
 async def replace_named(
     person_id: int,
     client: Any,
@@ -258,19 +308,23 @@ async def replace_named(
     except Exception:
         logger.warning("redrafts: couldn't read the open drafts", exc_info=True)
         return []
-    named: list[tuple[drafts.DraftRow, Any]] = []
+    # Each earlier draft is read, and taken out, in the mailbox it was saved in.
+    named: list[tuple[drafts.DraftRow, Any, Any]] = []
     for row in rows:
-        readable, found = await _read(client, row)
+        box = client if _same_mailbox(client, row) else _row_client(person_id, row)
+        if box is None:
+            continue
+        readable, found = await _read(box, row)
         if readable and found is not None and _names_draft(words, found.message):
-            named.append((row, found))
+            named.append((row, found, box))
     if len(named) != 1:
         if named:
             logger.info("redrafts: %d drafts matched the named words; deleting none", len(named))
         return []
     outcomes: list[str] = []
-    for row, found in named:
+    for row, found, box in named:
         try:
-            outcome = await _retire(client, row, found, now)
+            outcome = await _retire(box, row, found, now)
         except Exception:
             logger.warning("redrafts: couldn't delete draft row %s", row.id, exc_info=True)
             continue

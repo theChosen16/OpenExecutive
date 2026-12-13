@@ -94,6 +94,85 @@ def test_the_executives_own_send_clears_the_drafts_it_replaced() -> None:
     assert drafts.count_waiting(owner, NOW) == 3
 
 
+def test_a_redraft_only_takes_out_drafts_in_its_own_mailbox() -> None:
+    from openexecutive.delegation.gmail import email_key, mailbox_key
+
+    owner = _owner()
+    mailbox = Mailbox()
+    mailbox.add("d1", [DANA])
+    _record(owner, "d1", "s1")  # their first mailbox
+    mailbox.add("d2", [DANA])
+    drafts.record(
+        owner, source=drafts.SOURCE_CHAT, thread_id="t1", draft_id="d2", message_id="m-d2", now=NOW,
+        session_id="s1", mailbox_id=email_key("olivia@work.example"),
+    )  # the same email, saved in their Work mailbox
+    mailbox.add("d3", [DANA])
+    new_row = _record(owner, "d3", "s1")
+    mailbox.email = mailbox_key(OWNER, "olivia@work.example")  # type: ignore[attr-defined]
+    gone = asyncio.run(redrafts.replace_earlier(
+        owner, mailbox, row_id=new_row, thread_id="t1", session_id="s1", to=[DANA], subject="Pilot dates", now=NOW,
+    ))
+    assert gone == 1 and mailbox.deleted == ["d2"]
+
+
+def test_after_a_send_a_draft_is_cleared_in_the_mailbox_it_was_saved_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    from openexecutive.delegation import gmail as gm
+    from openexecutive.delegation import mailboxes
+
+    owner = _owner()
+    first, work = Mailbox(), Mailbox()
+    work.add("d1", [DANA])
+    box_id, key = "c" * 16, gm.mailbox_key(OWNER, "olivia@work.example")
+    drafts.record(
+        owner, source=drafts.SOURCE_CHAT, thread_id="t1", draft_id="d1", message_id="m-d1", now=NOW,
+        session_id="s1", mailbox_id=box_id,
+    )
+    monkeypatch.setattr(mailboxes, "key_by_id", lambda pid, email, b: key if b == box_id else "")
+    opened: list[str] = []
+    monkeypatch.setattr(gm, "gmail_for", lambda k: opened.append(k) or (work if k == key else first))
+    gone = asyncio.run(redrafts.clear_after_send("s1", {DANA}, subject="Re: Pilot dates", now=NOW))
+    assert gone == 1 and work.deleted == ["d1"] and first.deleted == []
+    assert key in opened
+
+
+def test_a_named_replacement_takes_out_the_draft_in_its_own_mailbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = _owner()
+    first, work = Mailbox(), Mailbox()
+    work.add("d1", [DANA], subject="Pine View LOIs")
+    drafts.record(
+        owner, source=drafts.SOURCE_CHAT, thread_id="t1", draft_id="d1", message_id="m-d1", now=NOW,
+        session_id="s-friday", mailbox_id="c" * 16,
+    )
+    first.add("d2", [DANA], subject="BOV on Big Sky")
+    new_row = _record(owner, "d2", "s-monday")
+    monkeypatch.setattr(redrafts, "_row_client", lambda pid, row: work if row.mailbox_id else None)
+    outcomes = asyncio.run(redrafts.replace_named(owner, first, row_id=new_row, words="pine view", now=NOW))
+    assert outcomes == ["deleted"] and work.deleted == ["d1"] and first.deleted == []
+
+
+def test_the_mailbox_of_the_one_draft_named_is_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    from openexecutive.delegation import gmail as gm
+    from openexecutive.delegation import mailboxes
+
+    owner = _owner()
+    first, work = Mailbox(), Mailbox()
+    work.add("d1", [DANA], subject="Pilot dates")  # to Dana, in Work
+    drafts.record(
+        owner, source=drafts.SOURCE_CHAT, thread_id="t1", draft_id="d1", message_id="m-d1", now=NOW,
+        session_id="s1", mailbox_id="c" * 16,
+    )
+    first.add("d2", [SAM], subject="Budget")  # to Sam, newer, in their first
+    _record(owner, "d2", "s1")
+    key = gm.mailbox_key(OWNER, "olivia@work.example")
+    monkeypatch.setattr(redrafts, "_row_client", lambda pid, row: work if row.mailbox_id else None)
+    monkeypatch.setattr(mailboxes, "key_by_id", lambda pid, email, b: key if b else email)
+    assert asyncio.run(redrafts.named_mailbox(owner, OWNER, first, "dana", NOW)) == key
+    assert asyncio.run(redrafts.named_mailbox(owner, OWNER, first, "sam budget", NOW)) == OWNER
+    # Words naming both, or none, name no mailbox.
+    assert asyncio.run(redrafts.named_mailbox(owner, OWNER, first, "northpeak", NOW)) == ""
+    assert asyncio.run(redrafts.named_mailbox(owner, OWNER, first, "zebra", NOW)) == ""
+
+
 def test_a_send_about_something_else_clears_nothing() -> None:
     owner = _owner()
     mailbox = Mailbox()

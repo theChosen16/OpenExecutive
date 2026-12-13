@@ -742,8 +742,10 @@ async def _send_chat_draft(
         raise SendRefused(409, "draft_gone", _DRAFT_GONE)
     if row_id in _CHANGING:
         raise SendRefused(409, "busy", _BEING_CHANGED)
-    client = gmail if gmail is not None else gmail_for(email)
-    status = await gmail_status(email, gmail=client)
+    box = mailboxes.key_by_id(person.id, email, row.mailbox_id)  # the mailbox it was saved in
+    client: Any = gmail if gmail is not None else gmail_for(box) if box else None
+    # Its mailbox gone from their list: not connected, never another one.
+    status = await gmail_status(box, gmail=client) if box else "not_configured"
     if status != "connected":
         raise SendRefused(409, BLOCKING_CODES.get(status, "gmail_error"), STATUS_MESSAGES[status])
 

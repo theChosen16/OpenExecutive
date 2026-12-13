@@ -196,6 +196,58 @@ def test_a_search_returns_one_line_summaries(roster: SimpleNamespace) -> None:
     assert "\n" not in full["threads"][1]["subject"]
 
 
+def test_with_several_mailboxes_a_search_looks_in_each_and_says_which(
+    roster: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openexecutive.delegation import gmail as gm
+    from openexecutive.delegation import mailboxes
+
+    work_key = gm.mailbox_key(OWNER, "olivia@work.example")
+    first = Mailbox(search=[ThreadSummary(id="t1", subject="Pilot", sender="Dana", date="Mon")])
+    work = Mailbox(search=[ThreadSummary(id="w1", subject="Pilot budget", sender="Sam", date="Tue")])
+    broken = Mailbox()
+    broken.fail = gm.GmailError("down")
+    other_key = gm.mailbox_key(OWNER, "liv@other.example")
+    other = Mailbox(search=[ThreadSummary(id="o1", subject="Someone else's", sender="X", date="Wed")])
+    boxes = [
+        SimpleNamespace(key=OWNER, label=OWNER, address=OWNER),
+        SimpleNamespace(key=work_key, label="Work", address="olivia@work.example"),
+        SimpleNamespace(key=gm.mailbox_key(OWNER, "liv@home.example"), label="Home", address="liv@home.example"),
+        SimpleNamespace(key=other_key, label="Other", address="liv@other.example"),
+    ]
+    checked: list[str] = []
+
+    async def status(key: str, *, gmail: Any = None) -> str:
+        checked.append(key)
+        # Its sign-in now opens another account.
+        return "mismatch" if key == other_key else "connected"
+
+    clients = {work_key: work, other_key: other}
+    monkeypatch.setattr(mailboxes, "several", lambda *a, **k: True)
+    monkeypatch.setattr(mailboxes, "list_for", lambda *a, **k: boxes)
+    monkeypatch.setattr(gm, "gmail_for", lambda key: clients.get(key, broken))
+    monkeypatch.setattr(gm, "gmail_status", status)
+    result = _search(_session(first), {"query": "pilot"})
+    assert result["status"] == "ok"
+    # One that couldn't be read, or whose sign-in opens another account, is
+    # passed over and named; the others are labelled.
+    assert [(t["thread_id"], t["mailbox"]) for t in result["threads"]] == [("t1", OWNER), ("w1", "Work")]
+    assert "pass that as `mailbox`" in result["note"]
+    assert result["not_searched"] == ["Home", "Other"] and "weren't searched" in result["not_searched_note"]
+    assert other_key in checked and work_key in checked
+    # A card's unattended work turn stays in the card's mailbox.
+    card_turn = _session(first)
+    card_turn.delegation_override = replace(card_turn.delegation_override, inbox_work=True)
+    pinned = _search(card_turn, {"query": "pilot"})
+    assert [t["thread_id"] for t in pinned["threads"]] == ["t1"] and "mailbox" not in pinned["threads"][0]
+    # One limit across all of them, taken from each in turn.
+    capped = _search(_session(first), {"query": "pilot", "max_results": 1})
+    assert [t["thread_id"] for t in capped["threads"]] == ["t1"]
+    # Naming one searches only the mailbox that was opened.
+    named = _search(_session(first), {"query": "pilot", "mailbox": "Work"})
+    assert [t["thread_id"] for t in named["threads"]] == ["t1"] and "mailbox" not in named["threads"][0]
+
+
 def test_a_search_remembers_which_senders_the_mail_service_authenticated(roster: SimpleNamespace) -> None:
     mailbox = Mailbox(search=[
         ThreadSummary(id="t1", subject="Pilot", sender="Exec <Exec@Co.Example>", date="Mon",
@@ -422,6 +474,18 @@ def test_a_thread_read_once_can_be_found_again_in_a_new_conversation(roster: Sim
     assert later.turn_delegation.touched_mail is True
     stored = mail_reads.recent(roster.principal, OWNER)
     assert [r.thread_id for r in stored] == ["t1"]
+
+
+def test_a_read_in_an_added_mailbox_is_not_noted_under_their_first(roster: SimpleNamespace) -> None:
+    from openexecutive.delegation import gmail as gm
+    from openexecutive.delegation import mail_reads
+
+    session = _thread_session(_msg(1, DANA, "Hi"))
+    # A client that opens their Work mailbox, as gmail_for's clients keep it.
+    session.delegation_override.gmail.email = gm.mailbox_key(OWNER, "olivia@work.example")
+    session.delegation_override.gmail.opened = "olivia@work.example"
+    assert _read(session, {"thread_id": "t1"})["status"] == "ok"
+    assert mail_reads.recent(roster.principal, OWNER) == []
 
 
 def test_words_that_match_nothing_say_to_search(roster: SimpleNamespace) -> None:

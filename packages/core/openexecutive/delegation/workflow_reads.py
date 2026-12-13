@@ -313,5 +313,8 @@ def specs() -> dict[str, tuple[str, str, dict[str, Any], Callable[..., Awaitable
             "Reads the mailbox or calendar of the person who created this workflow "
             "(As you), as theirs alone. " + str(tool["description"])
         )
-        out[name] = (name, description, tool["input_schema"], _reader(chat_name, MAIL_READ_TOOL_HANDLERS[chat_name]))
+        # A workflow reads its creator's first mailbox only: no `mailbox`.
+        schema = dict(tool["input_schema"])
+        schema["properties"] = {k: v for k, v in schema.get("properties", {}).items() if k != "mailbox"}
+        out[name] = (name, description, schema, _reader(chat_name, MAIL_READ_TOOL_HANDLERS[chat_name]))
     return out

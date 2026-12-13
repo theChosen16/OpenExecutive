@@ -62,7 +62,8 @@ def _closed(row: Any) -> dict[str, Any] | None:
     return None
 
 
-async def _client(person: Any, gmail: Any) -> Any:
+async def _client(person: Any, gmail: Any, row: Any = None) -> Any:
+    from openexecutive.delegation import mailboxes
     from openexecutive.delegation.gmail import (
         BLOCKING_CODES,
         STATUS_MESSAGES,
@@ -72,9 +73,11 @@ async def _client(person: Any, gmail: Any) -> Any:
     )
     from openexecutive.delegation.reply_send import SendRefused
 
-    email = normalize_email(person.email)
-    client = gmail if gmail is not None else gmail_for(email)
-    status = await gmail_status(email, gmail=client)
+    # The mailbox the draft was saved in (their first one, or an added one).
+    email = mailboxes.key_by_id(person.id, normalize_email(person.email), row.mailbox_id if row is not None else None)
+    client: Any = gmail if gmail is not None else gmail_for(email) if email else None
+    # Its mailbox gone from their list: not connected, never another one.
+    status = await gmail_status(email, gmail=client) if email else "not_configured"
     if status != "connected":
         raise SendRefused(409, BLOCKING_CODES.get(status, "gmail_error"), STATUS_MESSAGES[status])
     return client
@@ -156,7 +159,7 @@ async def state(
         closed = _closed(row)
         if closed is not None:
             return closed
-        return await _read(row, await _client(person, gmail), now or datetime.now(UTC))
+        return await _read(row, await _client(person, gmail, row), now or datetime.now(UTC))
 
 
 async def _save(
@@ -193,7 +196,7 @@ async def _save(
             raise SendRefused(409, "busy", "This draft is being changed or sent right now. Try again in a moment.")
         _CHANGING.add(row.id)
         try:
-            client = await _client(person, gmail)
+            client = await _client(person, gmail, row)
             current = await _read(row, client, now)
             if current["status"] == CHANGED:
                 raise SendRefused(
@@ -407,7 +410,7 @@ async def discard(
             raise SendRefused(409, "busy", "This draft is being changed or sent right now. Try again in a moment.")
         _CHANGING.add(row.id)
         try:
-            client = await _client(person, gmail)
+            client = await _client(person, gmail, row)
             current = await _read(row, client, now)
             if current["status"] == CHANGED:
                 raise SendRefused(
