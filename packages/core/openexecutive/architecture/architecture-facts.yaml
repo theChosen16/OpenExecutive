@@ -12105,6 +12105,26 @@ delegation:
     calendarView, cancelled and working-location left out, one-line fields,
     data-not-instructions note. Nothing kept. The Act as me addendum names
     it and says reading the calendar counts as reading their mail.
+  mailboxes: |
+    More than one mailbox per person (delegation.mailboxes). The first stays
+    filed under their People email (gmail.credential_path(email)); each added
+    one is its own credential file in <email_key(email)>.d/<email_key(mailbox)>.json,
+    reached by a mailbox key "person::mailbox" (gmail.mailbox_key / key_owner /
+    key_mailbox; a colon never appears unquoted in an address). gmail_for,
+    gmail_status, mailbox_of, credential_provider, both load_credential and
+    outlook._store_rotated take a key; file_matches requires the file's email
+    to be the owner and, for an added one, its mailbox to be the key's.
+    Listing reads the files (connect-own-gmail.py / connect-own-outlook.py
+    --add write them); a file not at its own key's path is skipped. Table
+    delegation_mailboxes (person_id, mailbox, name, is_default, updated_at;
+    PK person_id+mailbox) keeps names (40 chars) and the default (chosen,
+    else the first listed). Routes GET /delegation/mailboxes, PATCH
+    /delegation/mailboxes/{id} {name?, default?: true}, DELETE (unlinks the
+    file, drops the row); id = email_key(address); audits
+    delegation_mailbox_changed / delegation_mailbox_removed, private, id
+    only. No limit, no new gate: sending from any mailbox is the same step.
+    Watcher, reply cards, drafts and mail tools still use the first mailbox
+    until they take a key.
   invites: |
     Meeting invites (delegation.invites), only with Read my calendar on
     (watching = calendar.enabled); off, an invite is skipped "automatic" as

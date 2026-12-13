@@ -88,6 +88,7 @@ from openexecutive.delegation.gmail import (
     _hide_tokens,
     clean_header,
     credential_path,
+    file_matches,
     html_to_text,
     mailbox_of,
     normalize_email,
@@ -192,7 +193,7 @@ def load_credential(email: str, *, directory: Path | None = None) -> OutlookCred
         return None
     if not isinstance(data, dict) or data.get("provider") != PROVIDER:
         return None
-    if normalize_email(str(data.get("email") or "")) != address:
+    if not file_matches(address, data):
         logger.warning("delegation.outlook: credential file %s is for another address", path.name)
         return None
     ms = data.get("microsoft")

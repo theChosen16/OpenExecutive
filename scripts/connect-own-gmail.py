@@ -25,8 +25,11 @@ the API's DELEGATION_GOOGLE_CREDENTIALS_DIR points at (Docker:
 /data/delegation_google/). No restart is needed — it is read on each use.
 --email is the address on your People entry. Sign in to any mailbox of
 yours: signing in shows it's yours, and the file saves the mailbox you
-signed in to, which is checked on each use. Do NOT commit the file — it
-holds your refresh token.
+signed in to, which is checked on each use. Run it again to replace that
+mailbox, or with --add to connect another mailbox of yours beside it (work,
+personal, ...): it lands in a folder named like your file, with ``.d`` on the
+end — copy the folder too. Do NOT commit the file — it holds your refresh
+token.
 """
 from __future__ import annotations
 
@@ -80,11 +83,50 @@ def credential_payload(
     }
 
 
-def write_credential(directory: pathlib.Path, email: str, payload: dict[str, Any]) -> pathlib.Path:
-    """Write the file with owner-only permissions (0700 directory, 0600 file)."""
+def credential_file(directory: pathlib.Path, email: str, *, added: str | None = None) -> pathlib.Path:
+    """Where the file goes — must match delegation.gmail.credential_path: your
+    first mailbox under your own address, an ``added`` one (--add) in your
+    own folder beside it, named from its address."""
+    address = (added or "").strip().lower()
+    if address and address != email.strip().lower():
+        return directory / f"{email_key(email)}.d" / f"{email_key(address)}.json"
+    return directory / f"{email_key(email)}.json"
+
+
+def first_mailbox(directory: pathlib.Path, email: str) -> str:
+    """The address your first mailbox's file opens (its ``mailbox``, else
+    ``email``), or "" with no first file — must match delegation.gmail.mailbox_of."""
+    path = directory / f"{email_key(email)}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    mailbox = str(data.get("mailbox") or "").strip().lower() if isinstance(data, dict) else ""
+    return mailbox or email.strip().lower()
+
+
+def add_conflict(directory: pathlib.Path, email: str, opened: str) -> str:
+    """Why ``opened`` can't be added beside your first mailbox, or "". Your
+    own address is always your first mailbox's place, and a mailbox already
+    there isn't added twice."""
+    address, own = opened.strip().lower(), email.strip().lower()
+    if address == own:
+        return (f"{address} is your own address, which is your first mailbox's place: "
+                "run it again without --add to connect it there.")
+    if address == first_mailbox(directory, email):
+        return f"{address} is already your first mailbox."
+    return ""
+
+
+def write_credential(
+    directory: pathlib.Path, email: str, payload: dict[str, Any], *, added: str | None = None,
+) -> pathlib.Path:
+    """Write the file with owner-only permissions (0700 directories, 0600 file)."""
     directory.mkdir(parents=True, exist_ok=True)
     os.chmod(directory, 0o700)
-    path = directory / f"{email_key(email)}.json"
+    path = credential_file(directory, email, added=added)
+    path.parent.mkdir(exist_ok=True)
+    os.chmod(path.parent, 0o700)
     tmp = path.with_suffix(".json.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -111,6 +153,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--email", required=True, help="Your own Gmail address (as on your People entry)")
     parser.add_argument("--calendar", action="store_true", help="Also allow your calendar: read it, and answer invites you accept or decline (Read my calendar)")
+    parser.add_argument("--add", action="store_true", help="Add this mailbox to the ones you already connected, instead of replacing your first one")
     args = parser.parse_args()
     scopes = [*SCOPES, CALENDAR_SCOPE] if args.calendar else SCOPES
     email = args.email.strip().lower()
@@ -147,12 +190,15 @@ def main() -> int:
     directory = pathlib.Path(
         os.environ.get("DELEGATION_GOOGLE_CREDENTIALS_DIR") or pathlib.Path.cwd() / "delegation-credentials"
     )
+    if args.add and (conflict := add_conflict(directory, email, opened)):
+        sys.exit(f"error: {conflict}")
     path = write_credential(
-        directory, email, credential_payload(email, creds.refresh_token, client_id, client_secret, scopes=scopes, mailbox=opened)
+        directory, email, credential_payload(email, creds.refresh_token, client_id, client_secret, scopes=scopes, mailbox=opened),
+        added=opened if args.add else None,
     )
     print(f"Saved {path}")
     print("Copy it into the API's DELEGATION_GOOGLE_CREDENTIALS_DIR (Docker: /data/delegation_google/),")
-    print("then open Delegate → Act as me. Do not commit it.")
+    print("then open Handled → Your email. Do not commit it.")
     return 0
 
 

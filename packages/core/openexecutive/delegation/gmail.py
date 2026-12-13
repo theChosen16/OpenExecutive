@@ -453,8 +453,59 @@ def credentials_dir() -> Path:
     return Path(get_settings().delegation_google_credentials_dir)
 
 
+# A person may connect more than one mailbox of their own. Their first one is
+# filed under their own address, as it always was. Every other one is reached
+# by a mailbox key: their address, this separator, then the mailbox's
+# address. A colon never appears unquoted in an address, so a key can't be
+# mistaken for one. Every function here that takes ``email`` for a mailbox
+# takes a key too (``delegation.mailboxes``).
+MAILBOX_SEP = "::"
+
+
+def mailbox_key(person_email: str | None, mailbox: str | None) -> str:
+    """The key that reaches ``person_email``'s mailbox ``mailbox``: their own
+    address for the first one (filed under it), else ``person::mailbox``."""
+    owner, address = normalize_email(person_email), normalize_email(mailbox)
+    if not owner or not address or address == owner:
+        return owner
+    return f"{owner}{MAILBOX_SEP}{address}"
+
+
+def key_owner(key: str | None) -> str:
+    """The person a mailbox key belongs to (their own address)."""
+    return normalize_email(key).split(MAILBOX_SEP, 1)[0]
+
+
+def key_mailbox(key: str | None) -> str:
+    """The mailbox a key names, or "" for a person's first mailbox (which
+    names its own address in its file: ``mailbox_of``)."""
+    parts = normalize_email(key).split(MAILBOX_SEP, 1)
+    return parts[1] if len(parts) == 2 else ""
+
+
+def added_dir(person_email: str, *, directory: Path | None = None) -> Path:
+    """Where ``person_email``'s added mailboxes are filed: one file each,
+    named from a hash of the mailbox's address."""
+    return (directory or credentials_dir()) / f"{email_key(key_owner(person_email))}.d"
+
+
 def credential_path(email: str, *, directory: Path | None = None) -> Path:
+    mailbox = key_mailbox(email)
+    if mailbox:
+        return added_dir(email, directory=directory) / f"{email_key(mailbox)}.json"
     return (directory or credentials_dir()) / f"{email_key(email)}.json"
+
+
+def file_matches(email: str, data: Any) -> bool:
+    """Whether a credential file's ``data`` is the one ``email`` (an address
+    or a mailbox key) should open: filed for the same person, and for an
+    added mailbox, naming that mailbox."""
+    if not isinstance(data, dict):
+        return False
+    if normalize_email(str(data.get("email") or "")) != key_owner(email):
+        return False
+    mailbox = key_mailbox(email)
+    return not mailbox or normalize_email(str(data.get("mailbox") or "")) == mailbox
 
 
 def credential_provider(email: str, *, directory: Path | None = None) -> str:
@@ -486,6 +537,10 @@ def mailbox_of(email: str | None, *, directory: Path | None = None) -> str:
     address = normalize_email(email)
     if not address:
         return ""
+    added = key_mailbox(address)
+    if added:
+        # An added mailbox's key names it; its file must name the same one.
+        return added
     try:
         data = json.loads(credential_path(address, directory=directory).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -510,7 +565,7 @@ def load_credential(email: str, *, directory: Path | None = None) -> GmailCreden
         return None
     if not isinstance(data, dict) or data.get("provider", PROVIDER) != PROVIDER:
         return None
-    if normalize_email(str(data.get("email") or "")) != address:
+    if not file_matches(address, data):
         logger.warning("delegation.gmail: credential file %s is for another address", path.name)
         return None
     user = data.get("authorized_user")

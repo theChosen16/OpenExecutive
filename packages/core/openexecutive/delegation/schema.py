@@ -38,6 +38,10 @@ TEXT_SENDS_TABLE = "delegation_text_sends"
 # (``delegation.mail_context``).
 NOTICED_TABLE = "delegation_noticed"
 MAIL_CONTEXT_TABLE = "delegation_mail_context"
+# What a person chose for each of their own mailboxes (``delegation.mailboxes``):
+# a name, and which one a brand-new email starts from. The mailboxes
+# themselves are their credential files.
+MAILBOXES_TABLE = "delegation_mailboxes"
 
 TABLES: tuple[str, ...] = (
     SETTINGS_TABLE,
@@ -64,9 +68,18 @@ TABLES: tuple[str, ...] = (
     TEXT_SENDS_TABLE,
     NOTICED_TABLE,
     MAIL_CONTEXT_TABLE,
+    MAILBOXES_TABLE,
 )
 
 _DDL: tuple[str, ...] = (
+    f"CREATE TABLE IF NOT EXISTS {MAILBOXES_TABLE} ("
+    "  person_id INTEGER NOT NULL,"
+    "  mailbox TEXT NOT NULL,"
+    "  name TEXT NOT NULL DEFAULT '',"
+    "  is_default INTEGER NOT NULL DEFAULT 0,"
+    "  updated_at TEXT,"
+    "  PRIMARY KEY (person_id, mailbox)"
+    ")",
     # One row per thing that came in for a person (an email, a phone
     # alert), theirs alone, deleted after ``noticed.KEEP``. ``item_key`` is
     # the source's own id; ``match_key`` the same item seen another way.

@@ -1639,6 +1639,112 @@ async def update_delegation_calendar(request: Request, body: CalendarUpdate) -> 
     return await _state(person)
 
 
+class MailboxOut(BaseModel):
+    """One of the caller's own mailboxes (``delegation.mailboxes``)."""
+
+    id: str
+    address: str
+    provider: str
+    name: str
+    default: bool
+    first: bool
+
+
+class MailboxesOut(BaseModel):
+    mailboxes: list[MailboxOut]
+    # The command that adds another one (self-hosted; the person runs it).
+    add_command: str
+    outlook_add_command: str
+
+
+class MailboxUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=200)
+    # Only true: a brand-new email starts from this one. Another mailbox
+    # being made the default is how this one stops being it.
+    default: Literal[True] | None = None
+
+
+def _mailboxes_out(person: Person) -> MailboxesOut:
+    from openexecutive.delegation import mailboxes
+
+    boxes = mailboxes.list_for(_person_id(person), person.email)
+    return MailboxesOut(
+        mailboxes=[
+            MailboxOut(
+                id=box.id, address=box.address, provider=box.provider,
+                name=box.name, default=box.default, first=box.first,
+            )
+            for box in boxes
+        ],
+        add_command=f"{_connect_command(person.email)} --add",
+        outlook_add_command=f"{_outlook_connect_command(person.email)} --add",
+    )
+
+
+def _mailbox(person: Person, mailbox_id: str) -> Any:
+    from openexecutive.delegation import mailboxes
+
+    box = mailboxes.find(_person_id(person), person.email, mailbox_id)
+    if box is None:
+        raise _refuse(404, "mailbox_not_found", "That mailbox isn't on your list.")
+    return box
+
+
+@router.get("/delegation/mailboxes", response_model=MailboxesOut)
+async def get_delegation_mailboxes(request: Request) -> MailboxesOut:
+    """The caller's own mailboxes: their first one, then each they added."""
+    return _mailboxes_out(_caller(request))
+
+
+@router.patch("/delegation/mailboxes/{mailbox_id}", response_model=MailboxesOut)
+async def update_delegation_mailbox(request: Request, mailbox_id: str, body: MailboxUpdate) -> MailboxesOut:
+    """Rename one of the caller's mailboxes, or start new emails from it."""
+    from openexecutive.delegation import mailboxes
+
+    person = _caller(request)
+    person_id = _person_id(person)
+    box = _mailbox(person, mailbox_id)
+    if body.name is not None:
+        try:
+            mailboxes.rename(person_id, box.address, body.name)
+        except ValueError as exc:
+            raise _refuse(422, "bad_name", str(exc)) from exc
+    if body.default:
+        mailboxes.make_default(person_id, box.address)
+    if body.name is not None or body.default:
+        _audit(
+            "delegation_mailbox_changed",
+            f"Person {person_id} changed one of their mailboxes",
+            {"person_id": person_id, "mailbox_id": box.id, "renamed": body.name is not None,
+             "default": bool(body.default)},
+        )
+    return _mailboxes_out(person)
+
+
+@router.delete("/delegation/mailboxes/{mailbox_id}", response_model=MailboxesOut)
+async def delete_delegation_mailbox(request: Request, mailbox_id: str) -> MailboxesOut:
+    """Take one of the caller's mailboxes off their list: its sign-in is
+    deleted, so the Executive no longer reaches it."""
+    from openexecutive.delegation import mailboxes
+
+    person = _caller(request)
+    person_id = _person_id(person)
+    box = _mailbox(person, mailbox_id)
+    try:
+        mailboxes.remove(person_id, box)
+    except OSError as exc:
+        logger.warning("delegation: couldn't remove mailbox %s for person %s", box.id, person_id, exc_info=True)
+        raise _refuse(503, "mailbox_remove_failed", "Couldn't remove that mailbox just now. Try again.") from exc
+    _audit(
+        "delegation_mailbox_removed",
+        f"Person {person_id} removed one of their mailboxes",
+        {"person_id": person_id, "mailbox_id": box.id},
+    )
+    return _mailboxes_out(person)
+
+
 @router.put("/delegation/disclosure", response_model=DelegationOut)
 async def update_delegation_disclosure(request: Request, body: DisclosureUpdate) -> DelegationOut:
     """The caller's own switches for the AI line on replies sent as them.
